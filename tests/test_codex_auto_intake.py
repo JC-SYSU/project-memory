@@ -1,4 +1,5 @@
 """Exercise the two installed Codex hook entry points against disposable projects."""
+from contextlib import closing
 import json
 from pathlib import Path
 import sqlite3
@@ -57,7 +58,7 @@ class AdmissionTests(unittest.TestCase):
                     palace = p / ".memory-palace"
                     capture, = (palace / "captures").iterdir()
                     frozen = capture.read_bytes()
-                    with sqlite3.connect(palace / "memory-palace.sqlite3") as db:
+                    with closing(sqlite3.connect(palace / "memory-palace.sqlite3")) as db:
                         old = db.execute("SELECT * FROM extraction_jobs").fetchall()
                         self.assertEqual(hook.process_payload(event(p, fields, {"source": "exec"})), "ignored")
                         self.assertEqual(db.execute("SELECT * FROM extraction_jobs").fetchall(), old)
@@ -74,7 +75,7 @@ class AdmissionTests(unittest.TestCase):
                     with patch.object(hook, "_wake_drainer"):
                         self.assertEqual(hook.process_payload(payload), "accepted")
                         self.assertEqual(hook.process_payload(payload), "duplicate")
-                    with sqlite3.connect(p / ".memory-palace/memory-palace.sqlite3") as db:
+                    with closing(sqlite3.connect(p / ".memory-palace/memory-palace.sqlite3")) as db:
                         self.assertEqual(db.execute("SELECT count(*) FROM extraction_jobs").fetchone(), (1,))
 
 

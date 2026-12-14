@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -62,7 +63,7 @@ class SessionSliceIndexTests(unittest.TestCase):
         for value in ("甲", "乙", "丙"):
             self.append(value * 5500 + " unique" + value)
         self.assertEqual(index.refresh(str(self.project))["updated_messages"], 3)
-        with index._reader(str(self.project)) as db:
+        with closing(index._reader(str(self.project))) as db:
             rows = db.execute("SELECT slice,body FROM docs ORDER BY ord").fetchall()
         self.assertEqual([number for number, _ in rows], [0, 0, 1])
         self.assertTrue(all(index.estimate_tokens(body) <= index.MESSAGE_CAP for _, body in rows))
@@ -85,7 +86,7 @@ class SessionSliceIndexTests(unittest.TestCase):
         self.assertEqual(index.search(str(self.project), "stableword"), [])
         with patch.object(index, "_collect", return_value={}):
             self.assertEqual(index.refresh(str(self.project))["removed_sessions"], 1)
-        with index._reader(str(self.project)) as db:
+        with closing(index._reader(str(self.project))) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM docs").fetchone()[0], 0)
 
     def test_explicit_exec_source_is_not_indexed(self):

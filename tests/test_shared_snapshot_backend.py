@@ -1,5 +1,6 @@
 """Real Rust subprocesses and SQLite transactions against an isolated HOME."""
 import concurrent.futures
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -43,7 +44,7 @@ class SharedSnapshotTests(unittest.TestCase):
         return json.loads(result.stdout if ok else result.stderr)
 
     def state(self):
-        with sqlite3.connect(recall.shared_path()) as db:
+        with closing(sqlite3.connect(recall.shared_path())) as db:
             return db.execute('SELECT revision,count FROM bodies WHERE id=?', (SID,)).fetchone(), \
                 db.execute('SELECT body FROM messages WHERE id=? ORDER BY ord', (SID,)).fetchall()
 
@@ -92,7 +93,7 @@ class SharedSnapshotTests(unittest.TestCase):
         path.parent.mkdir(parents=True)
         signature = json.dumps([[str(self.source), 0, 0, 0, 0, 0, 0, 0]])
         self.source.unlink()
-        with sqlite3.connect(path) as db:
+        with closing(sqlite3.connect(path)) as db, db:
             db.executescript("""
                 CREATE TABLE epoch(n INTEGER NOT NULL);
                 INSERT INTO epoch VALUES(9);
@@ -110,7 +111,7 @@ class SharedSnapshotTests(unittest.TestCase):
         self.assertEqual((ticket['epoch'], ticket['sessions'][0]['revision']), (10, 9))
         self.assertEqual(ticket['sessions'][0]['state'], 'missing')
         self.assertEqual(recall.recall(str(self.project), 'archivalmessage')['returned_count'], 1)
-        with sqlite3.connect(path) as db:
+        with closing(sqlite3.connect(path)) as db:
             self.assertEqual(db.execute('SELECT palace_title FROM bodies').fetchone()[0], 'Kept title')
 
     def test_first_build_failure_then_source_removal_recovers(self):
@@ -153,14 +154,14 @@ class SharedSnapshotTests(unittest.TestCase):
     def test_commit_failure_never_returns_ready_ticket(self):
         self.request()
         before = self.state()
-        with sqlite3.connect(recall.shared_path()) as db:
+        with closing(sqlite3.connect(recall.shared_path())) as db, db:
             epoch = db.execute('SELECT n FROM epoch').fetchone()
             db.execute("CREATE TRIGGER fail_epoch BEFORE UPDATE ON epoch BEGIN SELECT RAISE(ABORT,'fixture commit failed'); END")
         with self.source.open('a') as f:
             f.write(self.line('commit recovery'))
         self.assertEqual(self.request(ok=False)['status'], 'failed')
         self.assertEqual(self.state(), before)
-        with sqlite3.connect(recall.shared_path()) as db:
+        with closing(sqlite3.connect(recall.shared_path())) as db, db:
             self.assertEqual(db.execute('SELECT n FROM epoch').fetchone(), epoch)
             db.execute('DROP TRIGGER fail_epoch')
         self.assertEqual(self.request()['status'], 'ready')
@@ -172,7 +173,7 @@ class SharedSnapshotTests(unittest.TestCase):
         self.assertEqual(sum(t['updated_sessions'] for t in tickets), 1)
         self.assertEqual(len({t['sessions'][0]['revision'] for t in tickets}), 1)
         self.assertEqual(len({t['epoch'] for t in tickets}), 6)
-        with sqlite3.connect(recall.shared_path()) as db:
+        with closing(sqlite3.connect(recall.shared_path())) as db:
             self.assertEqual(db.execute('PRAGMA integrity_check').fetchone(), ('ok',))
         self.assertEqual(self.request()['updated_sessions'], 0)
 
@@ -181,7 +182,7 @@ class SharedSnapshotTests(unittest.TestCase):
             results = list(pool.map(lambda _: recall.recall(str(self.project), 'baseline'), range(6)))
         self.assertTrue(all(r['returned_count'] == 1 for r in results))
         self.assertEqual(len({r['snapshot_id'] for r in results}), 1)
-        with sqlite3.connect(recall.index_path(str(self.project))) as db:
+        with closing(sqlite3.connect(recall.index_path(str(self.project)))) as db:
             self.assertEqual(db.execute('PRAGMA integrity_check').fetchone(), ('ok',))
             self.assertEqual(db.execute('SELECT count(*) FROM messages').fetchone()[0], 1)
 
@@ -201,7 +202,7 @@ class SharedSnapshotTests(unittest.TestCase):
         self.assertTrue(message['truncated'])
         self.assertLessEqual(message['estimated_tokens'], 4000)
         self.assertEqual(self.state()[1][0][0], body)
-        with sqlite3.connect(recall.index_path(str(self.project))) as db:
+        with closing(sqlite3.connect(recall.index_path(str(self.project)))) as db:
             self.assertLess(len(db.execute('SELECT body FROM messages').fetchone()[0]), len(body))
         offset = message['next_offset']
         restored = message['body'][:-len(recall.VIEW_MARKER)]
