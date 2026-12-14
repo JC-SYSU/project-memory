@@ -546,9 +546,12 @@ mod overlap_test {
     #[test]
     fn changed_read_preserves_prior_messages_until_retry() {
         let dir = std::env::temp_dir().join(format!(
-            "reader-overlap-{}-{:?}",
+            "reader-overlap-{}-{}",
             std::process::id(),
             SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
         ));
         fs::create_dir(&dir).unwrap();
         let file = dir.join("session.jsonl");

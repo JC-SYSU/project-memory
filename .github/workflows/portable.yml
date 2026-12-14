@@ -13,9 +13,9 @@ jobs:
       PYTHONUTF8: "1"
       PYTHONPATH: src
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: runner.os == 'macOS'
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         if: runner.os != 'macOS'
         with:
           sparse-checkout: |
@@ -29,12 +29,17 @@ jobs:
             docs
             tools
             prompts
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
       - run: python -m pip install -r requirements.txt pytest
-      - run: cargo build --release --locked --bins --manifest-path native/transcript/Cargo.toml
-      - run: cargo test --locked --manifest-path native/transcript/Cargo.toml
-      - run: cargo test --locked --manifest-path cc-integration/session-snapshot-compact/native/Cargo.toml
-      - run: python -m pytest tests cc-integration/tests -q
-      - run: python tests/isolated_install.py
+      - id: build
+        run: cargo build --release --locked --bins --manifest-path native/transcript/Cargo.toml
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: cargo test --locked --manifest-path native/transcript/Cargo.toml
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: cargo test --locked --manifest-path cc-integration/session-snapshot-compact/native/Cargo.toml
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python -m pytest tests cc-integration/tests -q
+      - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python tests/isolated_install.py
