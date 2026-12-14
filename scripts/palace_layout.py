@@ -75,7 +75,23 @@ def links(home, release, options):
     return dict(distinct.values())
 
 
-def registration(home, client, options):
+def windows_codex_command(argv, *, legacy=False):
+    """Keep the reviewed PowerShell repair byte-for-byte for ordinary paths."""
+
+    def argument(value):
+        if not isinstance(value, PureWindowsPath):
+            return value  # fixed interpreter flags only
+        text = str(value)
+        if any(c in text for c in '\r\n"“”„‟'):
+            raise ValueError("Codex PowerShell 路径含不支持的字符")
+        if not legacy:
+            text = text.replace("`", "``").replace("$", "`$")
+        return f'"{text}"'
+
+    return ("" if legacy else "& ") + " ".join(map(argument, argv))
+
+
+def registration(home, client, options, *, legacy=False):
     # Client commands always traverse the managed link, even on upgrade.
     base = home / ("." + client) / "memory-palace"
     windows = isinstance(base, PureWindowsPath)
@@ -91,11 +107,7 @@ def registration(home, client, options):
                 "'" + str(a).replace("'", "''") + "'" for a in argv
             )
         elif windows and client == "codex":
-            if any(any(c in str(a) for c in '%!\r\n"') for a in argv):
-                raise ValueError("Codex cmd.exe 路径含不支持的字符")
-            command = " ".join(
-                f'"{a}"' if isinstance(a, PureWindowsPath) else a for a in argv
-            )
+            command = windows_codex_command(argv, legacy=legacy)
         else:
             command = shlex.join(
                 [

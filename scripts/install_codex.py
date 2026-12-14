@@ -49,8 +49,12 @@ def render(template_name: str) -> str:
                     rel = hook["command"].removeprefix("{{PYTHON}} -B {{INSTALL_DIR}}/")
                     script = str(REPO / rel)
                     if os.name == "nt":
-                        # Codex's default Windows command-hook shell is cmd.exe.
-                        hook["command"] = f'"{PYTHON}" -B "{script}"'
+                        from pathlib import PureWindowsPath
+                        from palace_layout import windows_codex_command
+
+                        hook["command"] = windows_codex_command(
+                            [PureWindowsPath(PYTHON), "-B", PureWindowsPath(script)]
+                        )
                     else:
                         hook["command"] = shlex.join((PYTHON, "-B", script))
         return json.dumps(data, ensure_ascii=False)

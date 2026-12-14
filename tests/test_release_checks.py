@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 repo = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(repo / "src"), str(repo / "scripts")]
 from memory_palace import provider
-from acceptance import receipt
+from acceptance import check_snapshot_access, receipt
 from palace_config import plan_configs
 from palace_layout import root
 
@@ -67,6 +67,25 @@ class Checks(unittest.TestCase):
         self.assertFalse(receipt(self.home, "codex", time.time() + 10))
         log.write_text(json.dumps(dict(row, status="warning")))
         self.assertFalse(receipt(self.home, "codex", 0))
+
+    def test_snapshot_probe_preserves_receipt_and_reports_access_failure(self):
+        check_snapshot_access(self.home, create=True)
+        base = self.data / "codex-snapshots"
+        self.assertEqual(list(base.iterdir()), [])
+        log = base / "hook-log.jsonl"
+        log.write_bytes(b"retained")
+        check_snapshot_access(self.home)
+        self.assertEqual(log.read_bytes(), b"retained")
+        self.assertEqual(list(base.iterdir()), [log])
+        with patch(
+            "acceptance.tempfile.TemporaryDirectory", side_effect=PermissionError
+        ):
+            with self.assertRaisesRegex(ValueError, "快照目录或回执无法读写"):
+                check_snapshot_access(self.home)
+        with patch("acceptance.os.open", side_effect=PermissionError):
+            with self.assertRaisesRegex(ValueError, "hook-log.jsonl"):
+                check_snapshot_access(self.home)
+        self.assertEqual(log.read_bytes(), b"retained")
 
     def test_activation_does_not_override_user_table(self):
         p = self.home / ".codex/config.toml"

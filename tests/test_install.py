@@ -185,7 +185,7 @@ class CodexTemplateTests(unittest.TestCase):
         )
         self.assertEqual(
             hooks["SessionEnd"][0]["hooks"][0]["command"],
-            f'"{python}" -B "{repo / "src" / "codex_sessionend_hook_runner.py"}"',
+            f'& "{python}" -B "{repo / "src" / "codex_sessionend_hook_runner.py"}"',
         )
         self.assertEqual(
             set(server["env_vars"]), {*install.ENV_NAMES, "PROJECT_MEMORY_HEALTH_ROOTS"}
@@ -438,7 +438,7 @@ class ReleaseTests(_TempHome):
                 self.assertEqual(cmd["shell"], "powershell")
                 self.assertIn("O''Brien", cmd["command"])
             else:
-                self.assertTrue(cmd["command"].startswith('"D:'))
+                self.assertTrue(cmd["command"].startswith('& "D:'))
                 self.assertEqual(
                     hooks["SessionStart"][0]["hooks"][0]["additionalContextLimit"], 0
                 )
@@ -448,6 +448,84 @@ class ReleaseTests(_TempHome):
                 for p in layout.links(home, layout.root(home), self.options)
             )
         )
+
+    def test_powershell_reviewed_commands_are_identical(self):
+        home = PureWindowsPath("D:/Test/甲 O'Brien & work")
+        old, server = layout.registration(home, "codex", self.options, legacy=True)
+        desired, current = layout.registration(home, "codex", self.options)
+        self.assertEqual(current, server)
+        self.assertEqual(
+            set(old), {"SessionStart", "SessionEnd", "PreCompact", "UserPromptSubmit"}
+        )
+        for groups in old.values():
+            entry = groups[0]["hooks"][0]
+            entry["command"] = "& " + entry["command"]
+        self.assertEqual(old, desired)
+        data = {"hooks": old}
+        before = json.dumps(data)
+        config.merge_hooks(data, desired)
+        self.assertEqual(json.dumps(data), before)
+
+    def test_powershell_variable_and_backtick_are_literal(self):
+        home = PureWindowsPath("D:/Test/$HOME `files")
+        groups, server = layout.registration(home, "codex", self.options)
+        for entries in groups.values():
+            self.assertIn("`$HOME ``files", entries[0]["hooks"][0]["command"])
+        self.assertIn("$HOME `files", server["command"])
+
+    def test_only_exact_complete_legacy_group_set_is_repaired(self):
+        home = PureWindowsPath("D:/Test")
+        old = layout.registration(home, "codex", self.options, legacy=True)[0]
+        new = layout.registration(home, "codex", self.options)[0]
+        for change in ("custom", "duplicate", "missing"):
+            data = json.loads(json.dumps({"hooks": old}))
+            groups = data["hooks"]["SessionStart"]
+            if change == "custom":
+                groups[0]["hooks"][0]["timeout"] += 1
+            elif change == "duplicate":
+                groups.append(groups[0])
+            else:
+                groups.pop()
+            before = json.dumps(data)
+            self.assertFalse(config.repair_legacy_hooks(data, old, new))
+            self.assertEqual(before, json.dumps(data))
+            with self.assertRaises(ValueError):
+                config.merge_hooks(data, new)
+
+    @unittest.skipUnless(os.name == "nt", "Windows upgrade")
+    def test_windows_upgrade_from_managed_legacy_and_reviewed_install(self):
+        first = self.apply()
+        path = self.home / ".codex/hooks.json"
+        old = layout.registration(self.home, "codex", self.options, legacy=True)[0]
+        other = {"hooks": [{"type": "command", "command": "other.py"}]}
+        old["UserPromptSubmit"].insert(0, other)
+        self.write_json(path, {"hooks": old})
+        before = path.read_bytes()
+        self.assertIn(path, config.plan_configs(self.home, self.options))
+        self.assertEqual(before, path.read_bytes())
+        upgraded = self.apply(self.release.with_name("new"))
+        self.assertFalse(upgraded["activated"])
+        current = layout.load(path)
+        self.assertEqual(current["hooks"]["UserPromptSubmit"][0], other)
+        self.assertEqual(config.plan_configs(self.home, self.options), {})
+        self.write_json(path, {**current, "keep": True})
+        config.rollback(self.home, upgraded)
+        self.assertEqual(layout.load(path), {"hooks": old, "keep": True})
+        self.assertEqual(layout.load(self.state), first)
+        self.write_json(path, current)
+        active = self.apply(activate=True)
+        reviewed = path.read_bytes()
+        upgraded = self.apply(self.release.with_name("final"))
+        self.assertTrue(upgraded["activated"])
+        self.assertEqual(reviewed, path.read_bytes())
+        config.rollback(self.home, upgraded)
+        self.assertEqual(layout.load(self.state), active)
+        self.assertEqual(reviewed, path.read_bytes())
+        self.write_json(path, {"hooks": old})
+        with self.assertRaisesRegex(ValueError, "撤回旧激活"):
+            self.apply(self.release.with_name("blocked"))
+        self.assertEqual(layout.load(path)["hooks"], old)
+        self.assertEqual(layout.load(self.state), active)
 
 
 if __name__ == "__main__":

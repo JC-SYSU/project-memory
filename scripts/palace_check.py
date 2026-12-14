@@ -13,6 +13,7 @@ import sys
 import tempfile
 import threading
 import uuid
+from contextlib import closing
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from palace_layout import (
@@ -118,8 +119,9 @@ def smoke(release, options):
             "-B",
             "-X",
             "utf8",
-            release / "scripts/palace_check.py",
+            Path(__file__).resolve(),
             json.dumps(options),
+            release,
         ],
         cwd=release,
         capture_output=True,
@@ -131,13 +133,76 @@ def smoke(release, options):
             s
             for s in proc.stdout.decode(errors="ignore").splitlines()
             if s in ("imports", "backend", "codex", "claude", "mcp-codex", "mcp-claude")
+            or s.startswith("PowerShell ")
+            and s.split(" ", 1)[1]
+            in ("UserPromptSubmit", "PreCompact", "SessionStart", "SessionEnd")
         ]
         raise ValueError(
             "隔离验收失败，阶段 "
             + (steps[-1] if steps else "启动 Python")
-            + "。检查 Python 依赖、FTS5、Rust 构建和路径。"
+            + (
+                "。检查 PowerShell、软链权限及安装路径。"
+                if steps and steps[-1].startswith("PowerShell ")
+                else "。检查 Python 依赖、FTS5、Rust 构建和路径。"
+            )
+        )
+    if os.name == "nt" and "codex" in options["clients"]:
+        print(
+            "[OK] PowerShell 已在隔离目录运行四条 Codex 命令，验证提醒、两次入队和压缩回填"
         )
     print("[OK] 临时会话 → Rust 快照 → MCP 服务检索和压缩组件")
+
+
+def check_windows_hooks(release, options, home, project, env, event, marker, shell):
+    # Only execute generated commands against disposable data, never user hooks.
+    from acceptance import receipt
+
+    hooks, _ = registration(home, "codex", options)
+    link = home / ".codex/memory-palace"
+    print("PowerShell UserPromptSubmit", flush=True)
+    link.symlink_to(release, target_is_directory=True)
+
+    def invoke(name, **fields):
+        print("PowerShell " + name, flush=True)
+        command = hooks[name][0]["hooks"][0]["command"]
+        payload = dict(
+            fields,
+            hook_event_name=name,
+            cwd=str(project),
+            session_id=event["session_id"],
+        )
+        result = subprocess.run(
+            [shell, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", command],
+            input=json.dumps(payload).encode(),
+            cwd=project,
+            env=env,
+            capture_output=True,
+            timeout=20,
+            check=True,
+        )
+        require(not result.stderr.strip(), name)
+        return result.stdout
+
+    def jobs():
+        db = project / ".memory-palace/memory-palace.sqlite3"
+        with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as conn:
+            return conn.execute("SELECT count(*) FROM extraction_jobs").fetchone()[0]
+
+    try:
+        prompt = json.loads(invoke("UserPromptSubmit", prompt=marker))
+        require(
+            "memory_recall" in prompt["hookSpecificOutput"]["additionalContext"],
+            "reminder",
+        )
+        invoke("PreCompact", **event)
+        require(jobs() == 1, "PreCompact capture")
+        data = json.loads(invoke("SessionStart", source="compact"))
+        require(marker in data["hookSpecificOutput"]["additionalContext"], "injection")
+        require(receipt(home, "codex", 0), "Codex receipt")
+        invoke("SessionEnd", transcript_path=event["transcript_path"], reason="other")
+        require(jobs() == 2, "SessionEnd capture")
+    finally:
+        link.unlink()
 
 
 async def fixture(release, options, home):
@@ -149,7 +214,8 @@ async def fixture(release, options, home):
     import memory_palace.worker_orchestrator  # noqa: F401
     import memory_palace_recall_mcp_server  # noqa: F401
 
-    sqlite3.connect(":memory:").execute("CREATE VIRTUAL TABLE t USING fts5(body)")
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE VIRTUAL TABLE t USING fts5(body)")
     require((release / "src/prompts/extraction_system.txt").is_file(), "prompt")
     project = home / "项目 with spaces"
     project.mkdir()
@@ -229,25 +295,39 @@ async def fixture(release, options, home):
                 cwd=str(project),
                 transcript_path=str(source),
             )
-            subprocess.run(
-                [sys.executable, "-B", release / "src/codex_precompact_hook_runner.py"],
-                cwd=project,
-                env=env,
-                input=json.dumps(event).encode(),
-                timeout=10,
-                check=True,
-            )
-            require(
-                (project / ".memory-palace/memory-palace.sqlite3").is_file(), "capture"
-            )
-            data = call(
-                [exe(release, CX_HOOK)],
-                dict(source="compact", cwd=str(project), session_id=sid),
-            )
-            require(
-                marker in data["hookSpecificOutput"]["additionalContext"],
-                "Codex injection",
-            )
+            if os.name == "nt":
+                shell = (
+                    Path(os.environ["SystemRoot"])
+                    / "System32/WindowsPowerShell/v1.0/powershell.exe"
+                )
+                check_windows_hooks(
+                    release, options, home, project, env, event, marker, shell
+                )
+            else:
+                subprocess.run(
+                    [
+                        sys.executable,
+                        "-B",
+                        release / "src/codex_precompact_hook_runner.py",
+                    ],
+                    cwd=project,
+                    env=env,
+                    input=json.dumps(event).encode(),
+                    timeout=10,
+                    check=True,
+                )
+                require(
+                    (project / ".memory-palace/memory-palace.sqlite3").is_file(),
+                    "capture",
+                )
+                data = call(
+                    [exe(release, CX_HOOK)],
+                    dict(source="compact", cwd=str(project), session_id=sid),
+                )
+                require(
+                    marker in data["hookSpecificOutput"]["additionalContext"],
+                    "Codex injection",
+                )
         else:
             mod = release / "cc-integration" / MOD
             require(
@@ -341,6 +421,11 @@ def doctor(home, release, options, *, run_smoke=True):
     pending = []
     state = load(root(home) / "installed.json")
     if "codex" in options["clients"]:
+        if os.name == "nt":
+            from acceptance import check_snapshot_access
+
+            check_snapshot_access(home, create=True)
+            print("[OK] 当前账户可读写 Codex 快照目录及已有回执日志")
         try:
             require_trust(home, options)
             print("[OK] Codex 已报告宫殿 hooks 受信")
@@ -405,7 +490,13 @@ def doctor(home, release, options, *, run_smoke=True):
         timeout=30,
     )
     missing = list(ENV_NAMES) if probe.returncode else []
-    if missing:
+    if (
+        os.environ.get("PROJECT_MEMORY_MODEL_PAUSED")
+        and not os.environ.get("PROJECT_MEMORY_MODEL")
+        and not (root(home) / "data/keyring-enabled").exists()
+    ):
+        print("[暂停] 此进程未配置活动抽取模型。保留原有暂停设置，未请求外部服务。")
+    elif missing:
         pending.append(
             "抽取需要 "
             + ", ".join(missing)
@@ -427,10 +518,16 @@ def doctor(home, release, options, *, run_smoke=True):
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="palace-") as temporary:
+        home = Path(temporary).resolve()
+        if os.name == "nt":
+            home = home / "甲 O'Brien & test"
+            home.mkdir()
         asyncio.run(
             fixture(
-                Path(__file__).resolve().parents[1],
+                Path(sys.argv[2]).resolve()
+                if len(sys.argv) > 2
+                else Path(__file__).resolve().parents[1],
                 json.loads(sys.argv[1]),
-                Path(temporary).resolve(),
+                home,
             )
         )

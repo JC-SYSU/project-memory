@@ -83,6 +83,22 @@ def merge_hooks(data, desired):
                 existing.append(group)
 
 
+def repair_legacy_hooks(current, legacy, desired):
+    """Recognize only the four original, unmodified Windows groups as a set."""
+    hooks = current.get("hooks", {})
+    if not isinstance(hooks, dict):
+        raise ValueError("hooks 应为对象")
+    if not all(
+        isinstance(hooks.get(event), list) and hooks[event].count(group) == 1
+        for event, (group,) in legacy.items()
+    ):
+        return False
+    for event, (group,) in legacy.items():
+        groups = hooks[event]
+        groups[groups.index(group)] = desired[event][0]
+    return True
+
+
 def plan_configs(home, options, *, activate=False, render=False):
     changes = {}
     for client in options["clients"]:
@@ -95,6 +111,21 @@ def plan_configs(home, options, *, activate=False, render=False):
                 raise ValueError(f"读取时文件已变化，请重试 {path}")
             before = dump(current) if path.suffix == ".json" else None
             if path == hp:
+                if client == "codex" and os.name == "nt":
+                    state = load(root(home) / "installed.json")
+                    if client in state.get("options", {}).get("clients", []):
+                        old = registration(home, client, options, legacy=True)[0]
+                        if repair_legacy_hooks(current, old, desired):
+                            if state.get("activated") or load(cp).get(
+                                "features", {}
+                            ).get("token_budget"):
+                                raise ValueError(
+                                    "检测到旧版四条 Windows 命令且压缩已激活。请暂停压缩，"
+                                    "按安装指南核对并撤回旧激活后再升级，避免钩子未受信时丢失上文。"
+                                )
+                            print(
+                                "检测到旧版 Windows 命令。--apply 将更新四条命令，随后需重新信任。"
+                            )
                 merge_hooks(current, desired)
             else:
                 if client == "codex":
@@ -290,6 +321,15 @@ def undo_registration(home, path, original, current, state):
     hooks, server = registration(home, client, state["options"])
     hp, cp, key = targets(home, client)
     if path == hp:
+        if client == "codex" and os.name == "nt":
+            legacy = registration(home, client, state["options"], legacy=True)[0]
+            if all(
+                group in old.get("hooks", {}).get(event, [])
+                for event, (group,) in legacy.items()
+            ):
+                if not repair_legacy_hooks(doc, hooks, legacy):
+                    raise ValueError("Windows 钩子已变化，请核对备份后手动合并")
+                return dump(doc)
         for event, groups in hooks.items():
             for group in groups:
                 if group in old.get("hooks", {}).get(event, []):

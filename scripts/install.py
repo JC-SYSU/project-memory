@@ -32,6 +32,7 @@ from palace_layout import (
     root,
 )
 from palace_config import atomic, commit, dump, plan_configs, rollback, validate_links
+from acceptance import check_snapshot_access
 
 
 def standard_location(home, has_codex=None):
@@ -222,7 +223,9 @@ def check_root(base):
         and any(base.iterdir())
         and not (base / ".managed").is_file()
     ):
-        raise ValueError(f"独立目录已被占用，拒绝接管 {base}")
+        raise ValueError(
+            f"独立目录已被占用，拒绝接管 {base}。首次迁移的手工备份应留在运行目录之外。"
+        )
 
 
 @contextlib.contextmanager
@@ -325,6 +328,8 @@ def main():
             activate_python(release)
             if plan_configs(home, options):
                 raise ValueError("注册不完整，先检查 --check")
+            if os.name == "nt":
+                check_snapshot_access(home, create=True)
             smoke(release, options)
             require_trust(home, options)
             changes = plan_configs(home, options, activate=True, render=True)
@@ -397,6 +402,8 @@ def main():
         test_link = base / (".probe-" + uuid.uuid4().hex)
         set_link(test_link, base / "data", None)
         test_link.unlink()
+        if os.name == "nt" and "codex" in clients:
+            check_snapshot_access(home, create=True)
         if (
             release.is_symlink()
             or release.resolve().parent != (base / "releases").resolve()
