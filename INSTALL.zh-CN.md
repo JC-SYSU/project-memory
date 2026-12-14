@@ -11,19 +11,19 @@
 
 ### 获取源码
 
-本次发布为 [v2026.12.14.1](https://github.com/JC-SYSU/project-memory/releases/tag/v2026.12.14.1)。已有用户先阅读下方「旧版升级」。从独立空目录开始，不在旧安装里执行 `git pull`。
+本次发布为 [v2026.12.14.2](https://github.com/JC-SYSU/project-memory/releases/tag/v2026.12.14.2)。已有用户先阅读下方「旧版升级」。从独立空目录开始，不在旧安装里执行 `git pull`。
 
-- Windows 和 Linux 可以直接下载 [无 GUI 核心源码包](https://github.com/JC-SYSU/project-memory/releases/download/v2026.12.14.1/project-memory-core-v2026.12.14.1.zip)，解压后进入含 `scripts/install.py` 的目录。确认保留了 `cc-integration/session-snapshot-compact/.claude-plugin/plugin.json`。不要选 GitHub 自动生成的完整 Source code 包。
-- macOS 完整版执行 `git clone --depth 1 --branch v2026.12.14.1 https://github.com/JC-SYSU/project-memory.git`，进入新目录。如只取核心包，预览和应用时都加 `--no-app`。
+- Windows 和 Linux 可以直接下载 [无 GUI 核心源码包](https://github.com/JC-SYSU/project-memory/releases/download/v2026.12.14.2/project-memory-core-v2026.12.14.2.zip)，解压后进入含 `scripts/install.py` 的目录。确认保留了 `cc-integration/session-snapshot-compact/.claude-plugin/plugin.json`。不要选 GitHub 自动生成的完整 Source code 包。
+- macOS 完整版执行 `git clone --depth 1 --branch v2026.12.14.2 https://github.com/JC-SYSU/project-memory.git`，进入新目录。如只取核心包，预览和应用时都加 `--no-app`。
 
 也可以用以下 Git 命令仅获取核心源码。Windows 使用 PowerShell。如果服务端不支持文件过滤，改用上面的核心包。
 
 ```sh
-git clone --depth 1 --branch v2026.12.14.1 --filter=blob:none --no-checkout https://github.com/JC-SYSU/project-memory.git
+git clone --depth 1 --branch v2026.12.14.2 --filter=blob:none --no-checkout https://github.com/JC-SYSU/project-memory.git
 cd project-memory
 git sparse-checkout init --cone
 git sparse-checkout set src scripts native cc-integration skills prompts templates tests tools docs
-git checkout --detach v2026.12.14.1
+git checkout --detach v2026.12.14.2
 git describe --tags --exact-match
 ```
 
@@ -51,6 +51,34 @@ python3 scripts/install.py --check
 
 ### 旧版升级
 
+#### Windows 从 v2026.12.14.1 继续
+
+在日常使用客户端的同一账户下打开普通 PowerShell。将新核心包解压到独立目录，进入含 `scripts/install.py` 的文件夹。已启用的四条 `&` 命令、钩子信任和压缩开关保持原状。使用原有安装选项。双客户端用户先运行两条只读命令。
+
+```powershell
+py -3 scripts/install.py --check-access
+py -3 scripts/install.py --client both --no-app
+```
+
+预检针对实际用户的运行目录。原 `data/exports` 拒绝访问且备用位置可用时，出现 **[兼容]** 可继续。新版在应用时为新导出准备 `data/exports-local`，原目录的旧文件及权限保留。仍可从客户端保留的原始会话再次导出。若原始会话已丢失，不能据此找回原导出。软链、重解析点、共享库拒绝访问、备用位置也受限等情况会停止。升级前的 `--check` 检查旧运行版本，旧版没有备用目录功能。请用新包的 `--check-access` 判断能否升级。
+
+核对预览、备份配置并等写入完成。若需退出客户端，先保存新目录路径。用户确认后依次执行，每一步核对 `$LASTEXITCODE`。
+
+```powershell
+py -3 scripts/install.py --client both --no-app --apply
+py -3 scripts/install.py --check
+```
+
+完整退出、重启客户端，再用本地测试项目的新非敏感标记验收。让助手调用 `memory_list_sessions` 找到会话，调用 `memory_read_session`，确认 `status=exported` 且返回的 Markdown 文件能读到标记。用 `continue-session` 接续，再按第 5 节复验召回和压缩。若要使用模型额度，先确认用户同意。保留已有外部抽取暂停设置。
+
+用户明确选择暂缓 Claude 真实压缩时，可以运行 `py -3 scripts/install.py --check --defer-claude-receipt`。本次仅将缺失的 Claude 回执列为「暂缓，未实测」，不改配置。其余故障、缺失的 Codex 回执、未受信命令、Claude 本地检查等仍照常报告。默认 `--check` 保留完整验收要求。
+
+**权限排查**。只读预检不读取会话正文，不写数据库。应用和检查还会在实际目录创建并清理临时测试文件。安装器为缺失的目录做准备，不改已有 ACL。管理员进程的结果不能代表普通权限。检查器汇总报错后，先区分「文件正被占用」和「拒绝访问」。前者可在相关进程退出后重试。后者请先核对所属账户与有效访问，确需更改时备份 ACL、说明最小授权范围并单独确认。
+
+- `data/reader` 需要列出、遍历和创建文件。主库需要读写，无需授予删除权限或创建子目录权限。SQLite 可能重新创建和清理 `-wal` 和 `-shm`，原有辅助文件需允许维护。不要手工删除主库、WAL 或 SHM。遇到拒绝访问时不会另建库替换旧档。
+- `data/codex-snapshots` 需要创建会话目录、写入新文件和追加日志。Claude 集成还会检查快照目录、收件目录和会话指针位置。预检不递归更改历史会话目录。
+- 若需回退，核对本次升级日志后按第 6 节撤销本批操作。旧版可能再次遇到原导出权限问题。新旧导出文件均保留。
+
 #### Windows 从 v2026.12.14 继续
 
 已经有独立运行目录时，保留原目录、迁移归档、已安装版本和项目数据。用同一 Windows 账户的普通 PowerShell 解压新核心包。进入新包目录，先确认 `py -3 --version`、`cargo --version`，再对照 `~/.memory-palace-runtime/installed.json` 核对选项。双客户端默认配置可按下面操作。
@@ -59,7 +87,7 @@ python3 scripts/install.py --check
 py -3 scripts/install.py --client both --no-app
 ```
 
-- **四条命令已有 `&`**。若曾在官方命令前手动加过 `& ` 并重新信任，保持原样。预览应列出新版本链接目标，无需重写这四条规则。先用新包的 `py -3 scripts/install.py --check` 核对当前安装。若已激活，确认它能从 Codex 读到受信状态。遇到自定义钩子冲突、不同用户目录或信任失败，先暂停切换并排查。无需执行旧版回退或再做初始迁移。
+- **四条命令已有 `&`**。若曾在官方命令前手动加过 `& ` 并重新信任，保持原样。预览应列出新版本链接目标，无需重写这四条规则。先用新包的 `py -3 scripts/install.py --check-access` 核对运行目录。若已激活，确认它能从 Codex 读到受信状态。遇到自定义钩子冲突、不同用户目录或信任失败，先暂停切换并排查。无需执行旧版回退或再做初始迁移。
 - **四条仍是没有 `&` 的旧命令**。确认 Codex 实际使用 PowerShell。若旧版已开启 `token_budget`，先暂停压缩。核对 `installed.json` 中的 journal 与对应 `backups/<journal>/changes.json`。只有确认上一批单独启用了压缩、前一状态未激活且版本相同，才在退出客户端并经用户同意后执行一次 `py -3 scripts/install.py --rollback` 撤销该激活。否则保留现场，先核对变更记录。重新预览，安装器只迁移旧版完整匹配的四条命令。迁移后按第 3 节重新信任并激活。
 - **只改过部分命令、或使用其他 shell**。先保存配置并核对启动环境。只对 Windows PowerShell 及 PowerShell 兼容命令使用此流程。不要盲目在 cmd.exe 命令前加 `&`，不要改其他程序的钩子。
 

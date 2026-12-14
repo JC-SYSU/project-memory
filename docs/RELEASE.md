@@ -1,5 +1,7 @@
 # 发布检查
 
+- Windows 检查两端 MCP 实际返回的合成导出文件。NTFS 测试只在临时目录模拟原导出位置拒绝访问，核对新文件读回、旧文件保留和原权限不变。预检应汇总多个失败目标，对共享主库只请求读写。参见 [Windows 文件访问权限](https://learn.microsoft.com/en-us/windows/win32/fileio/file-access-rights-constants) 和 [SQLite WAL 生命周期](https://sqlite.org/wal.html)。
+
 - 确认 git status 包含新增源码、两个 Cargo.lock、插件隐藏清单、Swift 资源和测试。检查暂存区排除凭据、备份、快照、真实会话、数据库、构建目录和用户绝对路径。保留 MIT 许可与 Rendering/markdown-it-LICENSE。公开版用系统符号区分客户端，不分发 App Store 图标。
 - 运行以下命令。设置 PYTHONPATH 为 src。Windows 使用 PowerShell 时用 `$env:PYTHONPATH='src'` 和 `$env:PYTHONUTF8='1'`。
 - macOS 从源码构建的本地签名不提供 Developer ID 或公证。分发预构建程序时另做签名、公证和完整性验收。

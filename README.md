@@ -6,10 +6,10 @@ Ask why a decision was made last week. Codex and Claude Code can search visible 
 
 ## Paste this into Codex or Claude Code
 
-Windows users can download the [v2026.12.14.1 core package](https://github.com/JC-SYSU/project-memory/releases/download/v2026.12.14.1/project-memory-core-v2026.12.14.1.zip). If you already added the PowerShell call operator to the four Codex hooks, keep those changes and follow the [upgrade instructions](INSTALL.md).
+Windows users can download the [v2026.12.14.2 core package](https://github.com/JC-SYSU/project-memory/releases/download/v2026.12.14.2/project-memory-core-v2026.12.14.2.zip). If you already added the PowerShell call operator to the four Codex hooks, keep those changes and follow the [upgrade instructions](INSTALL.md).
 
 ```text
-Install or upgrade Project Memory for this user from https://github.com/JC-SYSU/project-memory/releases/tag/v2026.12.14.1 for the Codex and Claude Code clients present. On Windows and Linux download only project-memory-core-v2026.12.14.1.zip. Check out the release tag and include the reader by default on macOS. Use a fresh directory and follow INSTALL.md. Check for an existing installation, preview the changes, keep all checkouts, settings and data, and apply once approved. Guide me through one manual action at a time and verify the result. Never ask for secrets in chat. Obtain separate consent before enabling extraction, paid probes or historical backfill. Run --check. Only run --activate-codex for an inactive integration once its hooks are trusted. Restart and verify. Report passed, pending, untested items and rollback steps separately.
+Install or upgrade Project Memory for this user from https://github.com/JC-SYSU/project-memory/releases/tag/v2026.12.14.2 for the Codex and Claude Code clients present. On Windows and Linux download only project-memory-core-v2026.12.14.2.zip. Check out the release tag and include the reader by default on macOS. Use a fresh directory and follow INSTALL.md. Check for an existing installation, preview the changes, keep all checkouts, settings and data, and apply once approved. Guide me through one manual action at a time and verify the result. Never ask for secrets in chat. Obtain separate consent before enabling extraction, paid probes or historical backfill. Run --check. Only run --activate-codex for an inactive integration once its hooks are trusted. Restart and verify. Report passed, pending, untested items and rollback steps separately.
 ```
 
 ## What's included

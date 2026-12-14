@@ -4,18 +4,18 @@
 
 ## Agent workflow
 
-Detect the OS, clients and any previous installation. Keep existing checkouts intact. Use a new directory for [v2026.12.14.1](https://github.com/JC-SYSU/project-memory/releases/tag/v2026.12.14.1). On Windows or Linux extract the [headless source package](https://github.com/JC-SYSU/project-memory/releases/download/v2026.12.14.1/project-memory-core-v2026.12.14.1.zip) and check that the hidden Claude plugin manifest is present. GitHub's automatic source archives include the macOS reader. Another way to fetch only the core files is a filtered Git checkout.
+Detect the OS, clients and any previous installation. Keep existing checkouts intact. Use a new directory for [v2026.12.14.2](https://github.com/JC-SYSU/project-memory/releases/tag/v2026.12.14.2). On Windows or Linux extract the [headless source package](https://github.com/JC-SYSU/project-memory/releases/download/v2026.12.14.2/project-memory-core-v2026.12.14.2.zip) and check that the hidden Claude plugin manifest is present. GitHub's automatic source archives include the macOS reader. Another way to fetch only the core files is a filtered Git checkout.
 
 ```sh
-git clone --depth 1 --branch v2026.12.14.1 --filter=blob:none --no-checkout https://github.com/JC-SYSU/project-memory.git
+git clone --depth 1 --branch v2026.12.14.2 --filter=blob:none --no-checkout https://github.com/JC-SYSU/project-memory.git
 cd project-memory
 git sparse-checkout init --cone
 git sparse-checkout set src scripts native cc-integration skills prompts templates tests tools docs
-git checkout --detach v2026.12.14.1
+git checkout --detach v2026.12.14.2
 git describe --tags --exact-match
 ```
 
-For the complete macOS version use `git clone --depth 1 --branch v2026.12.14.1 https://github.com/JC-SYSU/project-memory.git` and enter the checkout. Run the preview, explain the affected paths, the change to compaction and possible provider charges. Apply with the user's authorization. Walk the user through each pending action one at a time. Before asking them to restart, give them the checkout path and the next check command. Resume with checks after restart. Report automatic checks, manual outcomes and outstanding work separately.
+For the complete macOS version use `git clone --depth 1 --branch v2026.12.14.2 https://github.com/JC-SYSU/project-memory.git` and enter the checkout. Run the preview, explain the affected paths, the change to compaction and possible provider charges. Apply with the user's authorization. Walk the user through each pending action one at a time. Before asking them to restart, give them the checkout path and the next check command. Resume with checks after restart. Report automatic checks, manual outcomes and outstanding work separately.
 
 ## Requirements
 
@@ -37,9 +37,17 @@ Clients are detected via PATH and known macOS desktop bundles. Specify `--client
 
 Exit 0 from apply means installation completed. A check returns 0 when its automated gates pass, 2 for pending steps and 1 for errors. Check with the user before running paid probes or processing historical sessions.
 
+## Windows upgrade from v2026.12.14.1
+
+Open a normal PowerShell window under the account that runs the clients. Extract the new core package to a fresh private directory. Run `py -3 scripts/install.py --check-access` there. This checks the actual runtime without writing. If the original export folder denies access, new exports can use `data/exports-local` within the same private runtime. Original exports and ACLs stay intact. An older installed version still uses its original directory until the upgrade. Never replace the shared database or remove WAL or SHM files manually.
+
+Preview with `py -3 scripts/install.py --client both --no-app` or the original client options. Resolve reported failures first. Keep your activation state, reviewed commands, backups, and extraction preferences. After approval and once writers are stopped, apply with the same options and `--apply`. Use `--check` to verify the installed version. These steps use disposable file probes and synthetic MCP sessions. Restart the clients. Test `memory_list_sessions`, `memory_read_session`, and `continue-session` using a new harmless marker, then retest search and compaction.
+
+If the user explicitly defers live Claude compaction, run `py -3 scripts/install.py --check --defer-claude-receipt`. This flags a missing Claude receipt as untested for this invocation only. Other checks remain active. A normal check still reports missing receipts as pending.
+
 ## Continue an existing Windows installation from v2026.12.14
 
-Use the new core package in a separate directory as the same ordinary user. Keep the old runtime, project data and backups. For the default two-client setup preview with `py -3 scripts/install.py --client both --no-app`. If you added the PowerShell call operator `& ` to the four original commands, leave it in place. Check the current installation with the new package's `py -3 scripts/install.py --check`. Verify trust in Codex. If command text and activation are unchanged, no new activation is needed.
+Use the new core package in a separate directory as the same ordinary user. Keep the old runtime, project data and backups. For the default two-client setup preview with `py -3 scripts/install.py --client both --no-app`. If you added the PowerShell call operator `& ` to the four original commands, leave it in place. Run the access check described above. Verify trust in Codex. If command text and activation are unchanged, no new activation is needed.
 
 For four unmodified legacy commands, confirm the client uses PowerShell. Pause compaction if already active. Inspect the last journal against the previous state. Only if that transaction solely activated compaction on the same release, close the client and obtain approval to roll back that single activation before upgrading. Stop on unknown changes. Re-preview after rollback. Review and trust changed commands before activation. Do not use the PowerShell prefix for a cmd.exe client.
 

@@ -8,6 +8,7 @@
 |---|---|---|
 | 安装 | scripts/install.py、palace_layout.py、palace_config.py | 检测客户端、筛选源码、构建、合并配置、切换软链、记录回退点 |
 | 检查 | scripts/palace_check.py、acceptance.py | 合成会话、stdio 调用、钩子信任、实际回执与手动步骤 |
+| Windows 权限 | scripts/palace_access.py、src/memory_palace/windows_access.py | 实际运行目录只读预检、临时读写探针、导出位置选择 |
 | 原文 | native/transcript | 发现两端源，处理 Codex 分段、归档、分支和 Claude 会话，发布共享快照 |
 | 召回 | src/memory_palace/session_snapshot_recall.py | SQLite FTS5、中文分词、消息地址、相关上下文读取 |
 | MCP | src/memory_palace_recall_mcp_server.py | 按启动工作目录绑定项目。两客户端共用七项工具 |
@@ -34,6 +35,7 @@
   data/claude-snapshots/             全文、last-compaction.json 和临时 .inbox
   data/claude-pointers/              Claude 会话与项目对应关系
   data/exports/                      会话导出，后续导出清理超过三天的旧文件
+  data/exports-local/                Windows 原导出目录拒绝访问时的新导出位置
   data/worker-drainer.lock           单 worker 进程锁
   data/keyring-enabled               本机配置选择标记
   backups/<id>/                      变更记录与配置原件，可能含隐私数据
@@ -44,6 +46,8 @@
 每个项目继续持有 `.memory-palace/`。其中有 memory-palace.sqlite3、captures、forks、召回索引及按需生成的切片索引。把它加入项目忽略规则。共享快照按项目绝对路径、客户端、会话 ID 区分，只保留最近成功版本。源消失时可保留快照，整会话导出仍要求原始记录可用。
 
 ## 接口与边界
+
+- Windows 的 `--check-access` 预检实际数据目录。自测另用隔离目录验证两端的会话列表、召回、导出和文件读回。受限的原导出目录保持原样，后续只在实际选用的目录清理过期导出。共享库始终使用原路径。
 
 - `memory_recall` 固定为四组关键词。默认 snapshot 分支使用原查询、消息级检索、单条约 4k 和整次约 8k tokens 的阅读预算。检索会先请求刷新。已发现的半写或写入竞争最多短等约两秒，未就绪时提示重试。无法识别归属的新文件等待下一次发现。
 - `memory_list_sessions`、`memory_read_session` 供浏览和接续。`memory_search_slices`、`memory_read_slice` 是只读实验工具，需要先用发行版本 venv、以 src 为模块路径运行 `python -m memory_palace.session_slice_index <项目绝对路径>`。
