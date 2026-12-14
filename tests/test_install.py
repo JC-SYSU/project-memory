@@ -325,6 +325,18 @@ class ReleaseTests(_TempHome):
         self.assertEqual(source.read_bytes(), before)
         self.assertFalse((self.home / ".claude").exists())
 
+    def test_dependency_error_names_stage_without_publishing_stderr(self):
+        args = ["python", "-I", "-X", "utf8", "-m", "pip", "install", "-r", "input"]
+        failed = subprocess.CompletedProcess(
+            args, 2, b"", b"private-url UnicodeEncodeError"
+        )
+        with mock.patch("install.subprocess.run", return_value=failed):
+            with self.assertRaisesRegex(
+                ValueError, "pip install.*UnicodeEncodeError"
+            ) as caught:
+                install.checked(args)
+        self.assertNotIn("private-url", str(caught.exception))
+
     def test_different_skill_is_preserved(self):
         dest = self.home / ".codex/skills/continue-session"
         dest.mkdir(parents=True)

@@ -6,8 +6,10 @@
 
 ## 复制给 Codex 或 Claude Code
 
+Windows 用户请使用 [v2026.12.14.1 核心包](https://github.com/JC-SYSU/project-memory/releases/download/v2026.12.14.1/project-memory-core-v2026.12.14.1.zip)。已手动加过 `&` 的用户可保留原有命令，从[Windows 续装](INSTALL.zh-CN.md#旧版升级)继续。
+
 ```text
-请为当前用户安装 https://github.com/JC-SYSU/project-memory 的记忆宫殿，接入本机已安装的 Codex 和 Claude Code。先识别系统。Windows 和 Linux 用 git clone --filter=blob:none --no-checkout，按 INSTALL.zh-CN.md 的非 GUI 稀疏检出清单取源码，绝不下载 apps/ 或 App 资产。macOS 默认包括淘记记。阅读当前提交的 INSTALL.zh-CN.md，按其中的 Agent 流程执行。先预览并说明修改范围，保留原配置、仓库和数据，获准后执行安装。遇到权限、信任、凭据、重启等人工步骤，一次只指导我完成当前一步，说明点哪里、输入什么、如何验证，然后继续检查。不要索取或显示密钥。未经单独同意不要测试付费服务或批量回填历史。运行 --check，完成信任后运行 --activate-codex 并复查。最后逐项报告通过、待操作和未实测项目，以及回退办法。
+请为当前用户安装或升级 https://github.com/JC-SYSU/project-memory/releases/tag/v2026.12.14.1 的记忆宫殿，接入本机已有的 Codex 和 Claude Code。Windows 和 Linux 只下载 project-memory-core-v2026.12.14.1.zip，macOS 检出同名版本标签并默认包括淘记记。进入独立新目录，按该版 INSTALL.zh-CN.md 执行。先检查旧安装，预览并说明修改范围，保留已有配置、仓库、快照和项目数据，获准后执行安装。遇到权限、信任、凭据、重启等人工步骤，一次指导我完成一项并验证结果。不要索取或显示密钥。启用外部抽取、测试付费服务和批量回填历史分别征得同意。运行 --check，仅在 Codex 尚未激活且钩子受信后运行 --activate-codex。重启复查并报告通过、待操作和未实测项目，以及回退办法。
 ```
 
 ## 各部分怎样工作

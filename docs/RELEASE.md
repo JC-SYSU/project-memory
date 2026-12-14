@@ -5,6 +5,7 @@
 - macOS 从源码构建的本地签名不提供 Developer ID 或公证。分发预构建程序时另做签名、公证和完整性验收。
 - [三平台自动验收](https://github.com/JC-SYSU/project-memory/actions/workflows/portable.yml)覆盖 Windows、macOS 和 Ubuntu 的 Rust、Python 测试及隔离安装、重复安装、未受信激活拦截和回退。以相应版本的运行结果为准。Windows 下用创建时间和修改时间记录源变动，文件身份字段不及 Unix 完整。普通用户的链接权限、目录大小写及不同驱动器别名要另外复测。
 - 在干净用户环境验证真实客户端信任、手动和自动压缩、收费服务授权、跨会话读取与升级回退。CI 不代替这些项目。
+- Windows 在 Python 3.12 和 3.14 下通过 Windows PowerShell 执行四条生成的 Codex 命令，检查提醒、入队、回填及回执。复核原版四条命令的迁移、已手动修复的安装升级、保留其他钩子和回退。真实桌面客户端需另测。参考 [PowerShell 调用运算符](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_operators#call-operator-) 与 [Codex 钩子命令执行逻辑](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/hooks/src/engine/command_runner.rs#L451-L518)。
 
 ```sh
 cargo build --locked --release --bins --manifest-path native/transcript/Cargo.toml

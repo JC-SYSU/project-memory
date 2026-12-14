@@ -11,19 +11,19 @@
 
 ### 获取源码
 
-本次发布为 [v2026.12.14](https://github.com/JC-SYSU/project-memory/releases/tag/v2026.12.14)。已有用户先阅读下方「旧版升级」。从独立空目录开始，不在旧安装里执行 `git pull`。
+本次发布为 [v2026.12.14.1](https://github.com/JC-SYSU/project-memory/releases/tag/v2026.12.14.1)。已有用户先阅读下方「旧版升级」。从独立空目录开始，不在旧安装里执行 `git pull`。
 
-- Windows 和 Linux 可以直接下载 [无 GUI 核心源码包](https://github.com/JC-SYSU/project-memory/releases/download/v2026.12.14/project-memory-core-v2026.12.14.zip)，解压后进入含 `scripts/install.py` 的目录。确认保留了 `cc-integration/session-snapshot-compact/.claude-plugin/plugin.json`。不要选 GitHub 自动生成的完整 Source code 包。
-- macOS 完整版执行 `git clone --depth 1 --branch v2026.12.14 https://github.com/JC-SYSU/project-memory.git`，进入新目录。如只取核心包，预览和应用时都加 `--no-app`。
+- Windows 和 Linux 可以直接下载 [无 GUI 核心源码包](https://github.com/JC-SYSU/project-memory/releases/download/v2026.12.14.1/project-memory-core-v2026.12.14.1.zip)，解压后进入含 `scripts/install.py` 的目录。确认保留了 `cc-integration/session-snapshot-compact/.claude-plugin/plugin.json`。不要选 GitHub 自动生成的完整 Source code 包。
+- macOS 完整版执行 `git clone --depth 1 --branch v2026.12.14.1 https://github.com/JC-SYSU/project-memory.git`，进入新目录。如只取核心包，预览和应用时都加 `--no-app`。
 
 也可以用以下 Git 命令仅获取核心源码。Windows 使用 PowerShell。如果服务端不支持文件过滤，改用上面的核心包。
 
 ```sh
-git clone --depth 1 --branch v2026.12.14 --filter=blob:none --no-checkout https://github.com/JC-SYSU/project-memory.git
+git clone --depth 1 --branch v2026.12.14.1 --filter=blob:none --no-checkout https://github.com/JC-SYSU/project-memory.git
 cd project-memory
 git sparse-checkout init --cone
 git sparse-checkout set src scripts native cc-integration skills prompts templates tests tools docs
-git checkout --detach v2026.12.14
+git checkout --detach v2026.12.14.1
 git describe --tags --exact-match
 ```
 
@@ -51,12 +51,39 @@ python3 scripts/install.py --check
 
 ### 旧版升级
 
+#### Windows 从 v2026.12.14 继续
+
+已经有独立运行目录时，保留原目录、迁移归档、已安装版本和项目数据。用同一 Windows 账户的普通 PowerShell 解压新核心包。进入新包目录，先确认 `py -3 --version`、`cargo --version`，再对照 `~/.memory-palace-runtime/installed.json` 核对选项。双客户端默认配置可按下面操作。
+
+```powershell
+py -3 scripts/install.py --client both --no-app
+```
+
+- **四条命令已有 `&`**。若曾在官方命令前手动加过 `& ` 并重新信任，保持原样。预览应列出新版本链接目标，无需重写这四条规则。先用新包的 `py -3 scripts/install.py --check` 核对当前安装。若已激活，确认它能从 Codex 读到受信状态。遇到自定义钩子冲突、不同用户目录或信任失败，先暂停切换并排查。无需执行旧版回退或再做初始迁移。
+- **四条仍是没有 `&` 的旧命令**。确认 Codex 实际使用 PowerShell。若旧版已开启 `token_budget`，先暂停压缩。核对 `installed.json` 中的 journal 与对应 `backups/<journal>/changes.json`。只有确认上一批单独启用了压缩、前一状态未激活且版本相同，才在退出客户端并经用户同意后执行一次 `py -3 scripts/install.py --rollback` 撤销该激活。否则保留现场，先核对变更记录。重新预览，安装器只迁移旧版完整匹配的四条命令。迁移后按第 3 节重新信任并激活。
+- **只改过部分命令、或使用其他 shell**。先保存配置并核对启动环境。只对 Windows PowerShell 及 PowerShell 兼容命令使用此流程。不要盲目在 cmd.exe 命令前加 `&`，不要改其他程序的钩子。
+
+确认预览后，留存当前配置备份，等旧 worker 完成，关闭正在写配置的客户端。若正在使用的助手也要退出，先将新目录路径和以下命令交给用户在普通 PowerShell 执行。每条执行完查看 `$LASTEXITCODE`。应用失败时先查看 `installed.json`，不要盲目重复执行。
+
+```powershell
+py -3 scripts/install.py --client both --no-app --apply
+py -3 scripts/install.py --check
+```
+
+Windows 自测会在临时用户目录通过 PowerShell 执行四条宫殿命令，验证召回提醒、压缩前和结束时各一次入队、压缩回填及回执。真实钩子的信任由 Codex 判断。已激活且命令未变时，无需重复激活。重启后用新标记复测。升级前的回执不计入本次验收。未登录的客户端、手动未测项目单列，`--check` 可因缺少新回执返回 2。
+
+若此前把模型名暂存为 `PROJECT_MEMORY_MODEL_PAUSED`，保持原状。只查变量是否存在。该变量只供识别，无法阻止仍持有活动模型名的旧进程或已启用的系统凭据配置。若检测到 `PROJECT_MEMORY_MODEL`、`data/keyring-enabled` 或仍在处理的任务，先核对暂停状态，不要自动恢复模型或启动真实测试。
+
+**快照权限**。安装、检查和激活会对 `~/.memory-palace-runtime/data/codex-snapshots` 做临时读写测试，并检查已有 `hook-log.jsonl` 的读取和追加权限。原文件内容与已有 ACL 保持不变。如果曾用管理员身份运行，先在普通权限下复查。同一账户能读历史文件，也可能无法写新回执。失败时先备份当前权限，检查该目录和日志的属性 → 安全 → 高级 → 有效访问。确需调整时先征得用户同意，只为当前账户补齐该目录下创建子目录、写入文件、追加日志和清理自测文件所需的权限。不要重置整个运行目录的 ACL 或向所有用户授权。复测通过再继续。
+
+#### 从更早版本迁移
+
 **已有独立安装**。若 `~/.memory-palace-runtime/installed.json` 和客户端软链一致，保留原选项，重新预览、应用。先关闭正在写入配置的其他客户端，避免并发更新。保留老版本以便回退。新增客户端或 GUI 可以重新应用。
 
 **旧版安装在客户端目录里**。安装器遇到同名目录、不同的 MCP 或钩子会停止。此时先完成以下迁移，切勿强行覆盖。
 
 1. 只读核对两个客户端的 `memory-palace`、`skills/continue-session` 和 Claude 的 `skills/session-snapshot-compact` 是否为普通目录或软链，检查真实目标、共享目录和未提交改动。列出涉及的配置文件及注册名，隐藏凭据。用户有旧抽取环境变量时，先提醒重启后的后台任务可能发送排队内容并产生费用。
-2. 把迁移清单、备份位置和恢复办法交用户确认。等旧 worker 完成，退出旧阅读器，暂停受影响的客户端。当前助手也要退出时，先给出接续用的新源码路径和下一条命令。把涉及的配置文件、旧入口、链接目标清单存入本机用户私有备份。只将已确认冲突的目录改名留档，保留源码改动和链接指向的原件。
+2. 把迁移清单、备份位置和恢复办法交用户确认。等旧 worker 完成，退出旧阅读器，暂停受影响的客户端。当前助手也要退出时，先给出接续用的新源码路径和下一条命令。把涉及的配置文件、旧入口、链接目标清单存入本机用户私有备份。首次安装的手工备份放在 `~/.memory-palace-runtime/` 之外，安装器会拒绝接管已有内容的普通目录。只将已确认冲突的目录改名留档，保留源码改动和链接指向的原件。
 3. 用 JSON 和 TOML 解析器只撤下已确认的旧项。Codex 检查 `~/.codex/hooks.json`、`~/.codex/config.toml` 中的宫殿钩子及 `mcp_servers.memory_palace_recall`。若旧版已接管压缩，配套停用其 `token_budget` 和回填钩子。Claude Code 检查 `~/.claude/settings.json` 中的捕获、提醒和读取路由，以及 `~/.claude.json` 中的 `mcpServers.memory-palace-recall`。保留同组其他规则、用户设置和授权。归属不明时暂停核对。
 4. 用新目录里的安装器重新预览，再应用、检查、激活。保留项目的 `.memory-palace/`、旧快照、缓存和客户端原始会话。新快照可从现存源重建，旧缓存中已失去源的内容需另行迁移。
 5. 如果切换失败，先检查新安装是否已提交。用第 6 节的 `--rollback` 撤销本次已提交的批次，再按备份清单还原人工移开的旧目录及配置条目，核对是否有后续改动。安装器无法代为恢复安装前的手工操作。确认只剩一个版本后再重启。

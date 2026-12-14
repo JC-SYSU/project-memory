@@ -1,5 +1,7 @@
 # 压缩与恢复
 
+Windows 上请先核对 Codex 使用的命令解释器。PowerShell 下四条宫殿命令以 `& ` 调用程序。已按该格式手动修复的安装可使用[新版安装器继续升级](../INSTALL.zh-CN.md#旧版升级)。在普通账户下验证快照目录写入及日志追加权限，再用新的无敏感标记验证真实回填。安装器产生的临时回执不计入真实验收。
+
 Codex 先注册 `SessionStart` 的 `^compact$` 同步命令，确认受信后执行 `--activate-codex`，再重启客户端。开关 `token_budget` 属于开发中特性，升级后需复核。程序按项目和当前 Codex 会话读取已就绪的共享快照，输出 `additionalContext`，并保存完整 Markdown。默认 24,000 字符，`CODEX_SNAPSHOT_COMPACT_MAX_CHARS` 可下调至 4,000。超过预算保留最近消息和完整文件路径。普通 PreCompact 负责入队，和回填职责分开。
 
 Claude Code 由 JS 桥接 `session.compact` 事件，将消息分片传给 Rust builder，主会话在手动与自动压缩时返回替换消息。快照可能包含工具输入与输出。默认最多 40,000 个 UTF-16 单位，按窗口调整，可用 `SESSION_SNAPSHOT_COMPACT_MAX_CHARS` 下调。子代理与 fork 使用客户端默认路径。缺少 builder 时插件返回 skip。

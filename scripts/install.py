@@ -114,8 +114,32 @@ def checked(args, *, env=None, cwd=None, timeout=1200):
         list(map(str, args)), cwd=cwd, env=env, timeout=timeout, capture_output=True
     )
     if result.returncode:
+        step = f"{Path(args[0]).name} {args[1]}"
+        if "-m" in args:
+            module = args.index("-m") + 1
+            step = "venv" if args[module] == "venv" else "pip " + args[module + 1]
+        reason = next(
+            (
+                name
+                for name in (
+                    "UnicodeEncodeError",
+                    "UnicodeDecodeError",
+                    "PermissionError",
+                    "FileNotFoundError",
+                    "SSLError",
+                    "ProxyError",
+                    "TimeoutError",
+                    "ReadTimeout",
+                    "No matching distribution",
+                    "WinError 206",
+                    "OSError",
+                )
+                if name.encode() in result.stderr
+            ),
+            "",
+        )
         raise ValueError(
-            f"{Path(args[0]).name} {args[1]} 失败 (exit {result.returncode})。请按 INSTALL.zh-CN.md 的依赖与构建排查步骤操作。"
+            f"{step} 失败 (exit {result.returncode}) {reason}。请按 INSTALL.zh-CN.md 的依赖与构建排查步骤操作。"
         )
 
 
@@ -128,21 +152,26 @@ def build(release, options, files):
         if hashlib.sha256(dst.read_bytes()).hexdigest() != expected:
             raise ValueError(f"复制时源文件变化 {rel}")
     print("准备独立 Python 环境和依赖…", flush=True)
-    checked([sys.executable, "-I", "-m", "venv", release / "venv"])
+    # Isolated mode ignores PYTHONUTF8. Keep redirected output and paths in UTF-8.
+    checked([sys.executable, "-I", "-X", "utf8", "-m", "venv", release / "venv"])
     py = python_at(release)
     checked(
         [
             py,
             "-I",
+            "-X",
+            "utf8",
             "-m",
             "pip",
             "install",
+            "--no-input",
+            "--quiet",
             "--disable-pip-version-check",
             "-r",
             release / "requirements.txt",
         ]
     )
-    checked([py, "-I", "-m", "pip", "check"])
+    checked([py, "-I", "-X", "utf8", "-m", "pip", "check"])
     print("构建锁定依赖的 Rust 后端和压缩组件…", flush=True)
     (release / "bin").mkdir()
     with tempfile.TemporaryDirectory(prefix="compile-", dir=release.parent) as temp:
