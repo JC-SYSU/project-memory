@@ -132,7 +132,17 @@ def smoke(release, options):
         steps = [
             s
             for s in proc.stdout.decode(errors="ignore").splitlines()
-            if s in ("imports", "backend", "codex", "claude", "mcp-codex", "mcp-claude")
+            if s
+            in (
+                "imports",
+                "backend",
+                "codex",
+                "claude",
+                "mcp-codex",
+                "mcp-claude",
+                "export-codex",
+                "export-claude",
+            )
             or s.startswith("PowerShell ")
             and s.split(" ", 1)[1]
             in ("UserPromptSubmit", "PreCompact", "SessionStart", "SessionEnd")
@@ -150,7 +160,7 @@ def smoke(release, options):
         print(
             "[OK] PowerShell 已在隔离目录运行四条 Codex 命令，验证提醒、两次入队和压缩回填"
         )
-    print("[OK] 临时会话 → Rust 快照 → MCP 服务检索和压缩组件")
+    print("[OK] 临时会话 → Rust 快照 → MCP 检索、会话列表、Markdown 导出读回和压缩组件")
 
 
 def check_windows_hooks(release, options, home, project, env, event, marker, shell):
@@ -397,9 +407,39 @@ async def fixture(release, options, home):
                     ),
                     "recall",
                 )
+                print("export-" + client, flush=True)
+                listing = await session.call_tool("memory_list_sessions", {})
+                require(
+                    not listing.isError
+                    and any(
+                        item["session_id"] == sid and item["available"]
+                        for item in listing.structuredContent["sessions"]
+                    ),
+                    "session list",
+                )
+                exported = await session.call_tool(
+                    "memory_read_session", {"session_id": sid}
+                )
+                require(not exported.isError, "session export")
+                report = exported.structuredContent
+                require(
+                    report["status"] == "exported"
+                    and report["session"]["session_id"] == sid,
+                    "session identity",
+                )
+                path = Path(report["path"])
+                require(
+                    path.resolve().parent == root(home) / "data/exports"
+                    and path.suffix == ".md"
+                    and marker in path.read_text(encoding="utf-8"),
+                    "read back synthetic export",
+                )
 
 
-def doctor(home, release, options, *, run_smoke=True):
+def doctor(home, release, options, *, run_smoke=True, defer_claude_receipt=False):
+    from palace_access import check_runtime
+
+    check_runtime(home, options, prepare=True, installed_release=release)
     desired = links(home, release, options)
     validate_links(home, desired, desired)
     for link, target in desired.items():
@@ -421,11 +461,6 @@ def doctor(home, release, options, *, run_smoke=True):
     pending = []
     state = load(root(home) / "installed.json")
     if "codex" in options["clients"]:
-        if os.name == "nt":
-            from acceptance import check_snapshot_access
-
-            check_snapshot_access(home, create=True)
-            print("[OK] 当前账户可读写 Codex 快照目录及已有回执日志")
         try:
             require_trust(home, options)
             print("[OK] Codex 已报告宫殿 hooks 受信")
@@ -472,6 +507,8 @@ def doctor(home, release, options, *, run_smoke=True):
                 client,
                 "发现本版构建后的快照记录与完整文件。请在客户端核对标记。",
             )
+        elif client == "claude" and defer_claude_receipt:
+            print("[暂缓] Claude 尚无本次安装后的压缩回执，按本次选项保留为未实测。")
         else:
             pending.append(
                 client

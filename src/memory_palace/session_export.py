@@ -20,6 +20,7 @@ import re
 import tempfile
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 from .session_browser import (
     Message,
@@ -53,7 +54,15 @@ def estimate_tokens(text: str) -> int:
 
 
 def export_directory() -> str:
-    return os.path.expanduser("~/.memory-palace-runtime/data/exports")
+    if os.name != "nt":
+        return os.path.expanduser("~/.memory-palace-runtime/data/exports")
+    from .windows_access import export_target, ordinary
+
+    base = Path.home().resolve() / ".memory-palace-runtime"
+    for folder in (base, base / "data"):
+        if not ordinary(folder, directory=True):
+            folder.mkdir(mode=0o700, exist_ok=True)
+    return str(export_target(base / "data", create=True))
 
 
 @dataclass(slots=True)
@@ -152,18 +161,25 @@ def export_session(project: str, session_id: str) -> SessionExport:
 
     lines, starts = _render(info, messages)
     text = "\n".join(lines) + "\n"
-    directory = export_directory()
-    os.makedirs(directory, mode=0o700, exist_ok=True)
-    if os.name != "nt":
-        os.chmod(directory, 0o700)
-    now = time.time()
-    _sweep(directory, now)
-    stamp = time.strftime("%Y%m%dT%H%M%S", time.localtime(now))
-    fd, path = tempfile.mkstemp(
-        prefix=f"session-{info.session_id[:8]}-{stamp}-", suffix=".md", dir=directory
-    )
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(text)
+    try:
+        directory = export_directory()
+        os.makedirs(directory, mode=0o700, exist_ok=True)
+        if os.name != "nt":
+            os.chmod(directory, 0o700)
+        now = time.time()
+        stamp = time.strftime("%Y%m%dT%H%M%S", time.localtime(now))
+        fd, path = tempfile.mkstemp(
+            prefix=f"session-{info.session_id[:8]}-{stamp}-", suffix=".md", dir=directory
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(text)
+        except OSError:
+            os.unlink(path)
+            raise
+        _sweep(directory, now)
+    except (OSError, ValueError):
+        raise SessionBrowserError("session_export_unavailable") from None
 
     tokens = estimate_tokens(text)
     exceeds = tokens > FULL_READ_TOKEN_THRESHOLD

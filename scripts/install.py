@@ -32,7 +32,7 @@ from palace_layout import (
     root,
 )
 from palace_config import atomic, commit, dump, plan_configs, rollback, validate_links
-from acceptance import check_snapshot_access
+from palace_access import check_runtime
 
 
 def standard_location(home, has_codex=None):
@@ -300,7 +300,7 @@ def selected(args, previous):
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     op = p.add_mutually_exclusive_group()
-    for flag in ("apply", "check", "activate-codex", "rollback"):
+    for flag in ("apply", "check", "check-access", "activate-codex", "rollback"):
         op.add_argument("--" + flag, action="store_true")
     p.add_argument(
         "--client", choices=["auto", "codex", "claude", "both"], default="auto"
@@ -308,7 +308,14 @@ def main():
     p.add_argument("--no-app", action="store_true")
     p.add_argument("--no-skill", action="store_true")
     p.add_argument("--no-route-hook", action="store_true")
+    p.add_argument(
+        "--defer-claude-receipt",
+        action="store_true",
+        help="仅适用 --check，明确暂缓 Claude 实际压缩回执，仍检查本地组件",
+    )
     args = p.parse_args()
+    if args.defer_claude_receipt and not args.check:
+        p.error("--defer-claude-receipt 只能与 --check 一起使用")
     if sys.version_info < (3, 11):
         raise ValueError("请安装 Python 3.11 或更新版本并使用该解释器重试")
     home = Path.home().resolve()
@@ -334,6 +341,12 @@ def main():
             ):
                 raise ValueError(f"{var} 指向非标准用户目录，请核对环境")
 
+    if args.check_access:
+        if os.name != "nt" or not previous:
+            raise ValueError("--check-access 用于已安装的 Windows 运行目录")
+        check_runtime(home, previous["options"])
+        return 0
+
     if args.rollback or args.check or args.activate_codex:
         if not previous:
             raise ValueError("没有已安装版本。先预览，再执行 --apply")
@@ -347,7 +360,9 @@ def main():
         from palace_check import doctor, require_trust, smoke
 
         if args.check:
-            return doctor(home, release, options)
+            return doctor(
+                home, release, options, defer_claude_receipt=args.defer_claude_receipt
+            )
         if "codex" not in options["clients"]:
             raise ValueError("未安装 Codex 集成")
         with install_lock(base):
@@ -357,8 +372,7 @@ def main():
             activate_python(release)
             if plan_configs(home, options):
                 raise ValueError("注册不完整，先检查 --check")
-            if os.name == "nt":
-                check_snapshot_access(home, create=True)
+            check_runtime(home, options, prepare=True, installed_release=release)
             smoke(release, options)
             require_trust(home, options)
             changes = plan_configs(home, options, activate=True, render=True)
@@ -409,6 +423,8 @@ def main():
             "Windows 需 Rust MSVC 工具链与 Visual Studio Build Tools 的「使用 C++ 的桌面开发」和 Windows SDK。"
         )
     if not args.apply:
+        if previous:
+            check_runtime(home, options)
         print(
             "预览完成。使用同样选项加 --apply 安装。历史回填和真实模型测试需另行选择。"
         )
@@ -431,8 +447,7 @@ def main():
         test_link = base / (".probe-" + uuid.uuid4().hex)
         set_link(test_link, base / "data", None)
         test_link.unlink()
-        if os.name == "nt" and "codex" in clients:
-            check_snapshot_access(home, create=True)
+        check_runtime(home, options, prepare=True)
         if (
             release.is_symlink()
             or release.resolve().parent != (base / "releases").resolve()
@@ -460,6 +475,7 @@ def main():
             from palace_check import require_trust
 
             require_trust(home, options)
+        check_runtime(home, options)
         commit(home, options, release, changes, previous)
     from palace_check import doctor
 

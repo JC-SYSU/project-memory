@@ -48,6 +48,13 @@ def check(home):
     assert (home / ".claude/memory-palace").samefile(release)
     assert (home / ".claude/skills/session-snapshot-compact").is_symlink()
     assert (release / "apps").exists() == (sys.platform == "darwin")
+    if os.name == "nt":
+        run(home, "--check-access")
+        assert installed.read_bytes() == first
+        assert (base / "data/reader").is_dir()
+        assert (base / "data/exports").is_dir()
+        assert not (base / "data/reader/snapshot-v1.sqlite").exists()
+        assert not list((base / "data/exports").iterdir())
     run(home, *flags, "--apply")
     assert installed.read_bytes() == first
     run(home, "--check", expected=(2,))

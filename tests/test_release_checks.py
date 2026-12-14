@@ -95,6 +95,59 @@ class Checks(unittest.TestCase):
             plan_configs(self.home, {"clients": ["codex"]}, activate=True)
         self.assertIn("enabled=false", p.read_text())
 
+    def test_only_claude_receipt_can_be_deferred(self):
+        import palace_check
+        from unittest.mock import Mock
+
+        options = {"clients": ["claude"], "app": False, "skill": False, "route": True}
+        release = self.data.parent / "releases/test"
+        release.mkdir(parents=True)
+        (release / "ready.json").write_text("{}")
+        with (
+            patch("palace_check.links", return_value={}),
+            patch("palace_check.plan_configs", return_value={}),
+            patch("palace_check.shutil.which", return_value="claude"),
+            patch(
+                "palace_check.subprocess.run", return_value=Mock(returncode=0)
+            ) as run,
+            patch("palace_access.check_runtime") as access,
+            patch.dict(os.environ, {"PROJECT_MEMORY_MODEL_PAUSED": "held"}, clear=True),
+            patch("builtins.print") as output,
+        ):
+            doctor = palace_check.doctor
+            self.assertEqual(doctor(self.home, release, options, run_smoke=False), 2)
+            self.assertEqual(
+                doctor(
+                    self.home,
+                    release,
+                    options,
+                    run_smoke=False,
+                    defer_claude_receipt=True,
+                ),
+                0,
+            )
+            self.assertIn("[暂缓]", str(output.call_args_list))
+            run.return_value.returncode = 1
+            self.assertEqual(
+                doctor(
+                    self.home,
+                    release,
+                    options,
+                    run_smoke=False,
+                    defer_claude_receipt=True,
+                ),
+                2,
+            )
+            access.side_effect = ValueError("denied")
+            with self.assertRaisesRegex(ValueError, "denied"):
+                doctor(
+                    self.home,
+                    release,
+                    options,
+                    run_smoke=False,
+                    defer_claude_receipt=True,
+                )
+
     def test_real_codex_hook_dormant_before_activation(self):
         import subprocess
 
