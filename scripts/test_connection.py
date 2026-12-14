@@ -16,7 +16,6 @@ flags.  Every failure prints a concrete fix suggestion (see INSTALL.md
 from __future__ import annotations
 
 import argparse
-import os
 import sys
 from pathlib import Path
 
@@ -39,16 +38,18 @@ _TIMEOUT_SECONDS = 60.0
 
 
 def main() -> int:
+    from memory_palace.provider import profile
+    values = profile()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--base-url", default=os.environ.get("PROJECT_MEMORY_BASE_URL", "")
+        "--base-url", default=values.get("PROJECT_MEMORY_BASE_URL", "")
     )
     parser.add_argument(
-        "--api-key", default=os.environ.get("PROJECT_MEMORY_API_KEY", "")
+        "--api-key", default=values.get("PROJECT_MEMORY_API_KEY", "")
     )
-    parser.add_argument("--model", default=os.environ.get("PROJECT_MEMORY_MODEL", ""))
+    parser.add_argument("--model", default=values.get("PROJECT_MEMORY_MODEL", ""))
     parser.add_argument(
-        "--effort", default=os.environ.get("PROJECT_MEMORY_REASONING_EFFORT", "high")
+        "--effort", default=values.get("PROJECT_MEMORY_REASONING_EFFORT", "high")
     )
     args = parser.parse_args()
 

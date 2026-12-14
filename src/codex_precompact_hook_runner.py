@@ -14,10 +14,12 @@ _SCRIPT_DIRECTORY = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIRECTORY not in sys.path:
     sys.path.insert(0, _SCRIPT_DIRECTORY)
 
+from memory_palace.codex_auto_intake import excluded_from_auto_intake
 from memory_palace.codex_precompact_adapter import (
     accept_codex_precompact,
     validate_precompact_payload,
 )
+from memory_palace.fork_registry import record_fork_from_capture
 from memory_palace.project_paths import ensure_project_state
 
 __all__ = ["RunnerInputError", "process_payload", "run_hook", "main"]
@@ -80,6 +82,7 @@ def process_payload(
     raise.  The original hook path (stdin -> _dispatch) is unchanged.
     """
     validate_precompact_payload(payload)
+    paths = None
     if payload.get("transcript_path") is None:
         # This branch never consults cwd, time, SQLite, or project directories.
         receipt = accept_codex_precompact(
@@ -90,6 +93,8 @@ def process_payload(
             now_epoch=0,
         )
     else:
+        if excluded_from_auto_intake(payload["transcript_path"]):
+            return "ignored"
         paths = ensure_project_state(payload.get("cwd"))
         receipt = accept_codex_precompact(
             payload,
@@ -101,6 +106,8 @@ def process_payload(
     if receipt.disposition not in _NORMAL_DISPOSITIONS:
         raise RuntimeError("unexpected_adapter_disposition")
     if receipt.disposition in ("accepted", "duplicate"):
+        if paths is not None:
+            record_fork_from_capture(paths.state_directory, payload["transcript_path"])
         _wake_drainer()
     return receipt.disposition
 

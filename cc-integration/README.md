@@ -1,3 +1,13 @@
+# Claude Code 集成
+
+[安装与验证](../INSTALL.zh-CN.md) · [压缩组件](../docs/COMPACTION.md)
+
+发布版由 scripts/install.py 统一注册。入口通过用户目录的 .claude/memory-palace 软链运行。提醒与 MCP 入口为 cc_windows_entry.py，两个平台均可直接使用。读取路由使用 route_session_read.py。捕获入口为 cc_capture_hook_runner.py，指针位于 ~/.memory-palace-runtime/data/claude-pointers/。session-snapshot-compact 是单独链接的 mod。历史回填默认预览，确认后才使用 --apply。
+
+以下保留早期实现资料，旧路径、脚本、安装和回填命令不适用于当前发布版。
+
+<details><summary>早期技术记录</summary>
+
 # cc-memory-capture — Claude Code → 记忆宫殿写路径接入（CC 侧，宫殿零改动）
 
 设计于 2026-09-06，随项目开源发布；本目录为对外的可移植副本，安装路径见 INSTALL.zh-CN.md「Claude Code 集成」。把 Claude Code 会话在 **PreCompact / SessionEnd** 两个里程碑
@@ -126,3 +136,6 @@ Hook 注册形态（P2 才安装，装到 `~/.claude/settings.json`）：
 **关键教训（写代码前必读）**：① 任何 import 宫殿模块的运行必须 `-B`，否则向宫殿写 pyc；② 格式实验必须用真实失败窗口——小合成窗口会全合规，是假信心；③ GLM-5.3-Flash 在本网关的 tool_choice/response_format 都是软执行（探针实测纯文本回答），但在**长窗口+正式抽取 prompt** 下工具调用 6/6 全绿——探针结果差时不要直接判死刑，要用真实任务形态复测；④ 写回/修复一律候选级，review_items 队列只增不减，处置后标 committed/rejected 并配审计事件。
 
 ## 回填驱动
+
+
+</details>

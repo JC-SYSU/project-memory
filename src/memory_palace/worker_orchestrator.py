@@ -23,13 +23,14 @@ Fake Transport；TCP 门使用 Fake Connector/Fake Sleep）。只使用标准库
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import socket
 import sqlite3
 import time
 import urllib.parse
 from typing import Any, Callable
 
-from .codex_normalizer import NormalizationError
+from .codex_normalizer import NormalizationError, normalize_capture
 from .contracts import Window
 from .extraction_core import ExtractionCoreError, RuntimeConfig, extract_window
 from .job_queue import (
@@ -55,6 +56,12 @@ DATABASE_ERROR = "database_error"
 # are historical material: retain generated records for later review, but do
 # not place them in the default active-recall set.
 _CHATGPT_WEB_SOURCE_SESSION_PREFIX = "chatgpt-web-v1:"
+
+#: Claude Code Captures are synthesized line-stable files; Codex threads carry
+#: a thread-global ordinal.  Cursor mode follows the source, not the client name.
+_CLAUDE_CODE_SOURCE_SESSION_PREFIX = "claude-code-v1:"
+_CURSOR_MODE_LINE = "line"
+_CURSOR_MODE_ORDINAL = "ordinal"
 
 #: Window Run 身份固定前缀（冻结规则，见 HANDOFF 第 8 节）。
 _WINDOW_RUN_ID_PREFIX = "w01"
@@ -179,20 +186,55 @@ def recover_interrupted_jobs(
     return recover_running(database_path, now_epoch=now_epoch)
 
 
-def _read_consumed_through_line(database_path: str, source_session_id: str) -> int:
-    """读取该 Session 已提交 cursor；不存在时视为 0。"""
+def _read_cursor(database_path: str, source_session_id: str) -> dict[str, Any]:
+    """Read the committed cursor, tolerating databases without the new columns.
+
+    An existing line cursor keeps line mode until the explicit migration maps
+    it to an ordinal; this worker never mixes modes silently.
+    """
     conn = sqlite3.connect(database_path)
     try:
-        row = conn.execute(
-            "SELECT consumed_through_line FROM session_cursor"
-            " WHERE source_session_id = ?",
-            (source_session_id,),
-        ).fetchone()
+        try:
+            row = conn.execute(
+                "SELECT consumed_through_line, consumed_through_ordinal,"
+                " cursor_mode FROM session_cursor"
+                " WHERE source_session_id = ?",
+                (source_session_id,),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            row = conn.execute(
+                "SELECT consumed_through_line FROM session_cursor"
+                " WHERE source_session_id = ?",
+                (source_session_id,),
+            ).fetchone()
+            if row is not None:
+                row = (row[0], None, _CURSOR_MODE_LINE)
     finally:
         conn.close()
     if row is None:
-        return 0
-    return int(row[0])
+        return {"exists": False, "line": 0, "ordinal": None, "mode": None}
+    mode = row[2] if row[2] in (_CURSOR_MODE_LINE, _CURSOR_MODE_ORDINAL) else _CURSOR_MODE_LINE
+    ordinal = row[1] if isinstance(row[1], int) and not isinstance(row[1], bool) else None
+    return {
+        "exists": True,
+        "line": int(row[0]),
+        "ordinal": ordinal,
+        "mode": mode,
+    }
+
+
+def _capture_cursor_mode(capture_path: str, source_session_id: str) -> str:
+    """Choose the first cursor mode from the capture's visible records."""
+    if source_session_id.startswith(
+        (_CLAUDE_CODE_SOURCE_SESSION_PREFIX, _CHATGPT_WEB_SOURCE_SESSION_PREFIX)
+    ):
+        return _CURSOR_MODE_LINE
+    messages = normalize_capture(capture_path)
+    if not messages:
+        return _CURSOR_MODE_LINE
+    if all(message.ordinal is not None for message in messages):
+        return _CURSOR_MODE_ORDINAL
+    return _CURSOR_MODE_LINE
 
 
 def _make_window_run_id(
@@ -201,8 +243,21 @@ def _make_window_run_id(
     """生成稳定的 Window Run 身份（冻结规则，字节级可复现）。
 
     同一 Job 对同一消费边界必须得到相同 run_id：这是 Commit Core 幂等
-    重放的唯一键，不解析正文、不使用内容 Hash、不读时间。
+    重放的唯一键，不解析正文、不使用内容 Hash、不读时间。  Line mode keeps
+    the historical four-element id; ordinal mode uses a distinct prefix so old
+    markers stay valid and replays never collide across the two axes.
     """
+    if window.cursor_mode == _CURSOR_MODE_ORDINAL:
+        return json.dumps(
+            [
+                _WINDOW_RUN_ID_PREFIX + "o",
+                job_id,
+                source_session_id,
+                window.consumed_through_ordinal,
+            ],
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
     return json.dumps(
         [_WINDOW_RUN_ID_PREFIX, job_id, source_session_id, window.consumed_through_line],
         ensure_ascii=False,
@@ -294,37 +349,56 @@ def run_once(
     source_session_id = job["source_session_id"]
     windows_committed = 0
 
-    # 1. 已提交 cursor + 1 为预处理起点；cursor 查询失败按 database_error 收敛。
+    # 1. 读取已提交游标。Codex 用线程全局 ordinal，其余来源用行号。
+    #    cursor 查询失败按 database_error 收敛；不在这里自动换算两种轴。
     try:
-        consumed_through_line = _read_consumed_through_line(
-            database_path, source_session_id
-        )
+        cursor = _read_cursor(database_path, source_session_id)
     except sqlite3.Error:
         return _mark_retryable(
             database_path, job_id, DATABASE_ERROR, now_epoch,
             retry_delay_seconds, windows_committed,
         )
-    start_line = consumed_through_line + 1
+
+    capture_path = job["capture_path"]
+    if not Path(capture_path).exists():
+        from .project_paths import relocated_codex_capture
+        capture_path = relocated_codex_capture(database_path, job) or capture_path
+    if cursor["mode"] == _CURSOR_MODE_ORDINAL:
+        cursor_mode = _CURSOR_MODE_ORDINAL
+        start_line = 1
+        start_ordinal = cursor["ordinal"] if cursor["ordinal"] is not None else 0
+    elif cursor["mode"] == _CURSOR_MODE_LINE:
+        cursor_mode = _CURSOR_MODE_LINE
+        start_line = cursor["line"] + 1
+        start_ordinal = None
+    else:
+        # First Job for this session: inspect the frozen capture once.
+        try:
+            cursor_mode = _capture_cursor_mode(
+                capture_path, source_session_id
+            )
+        except NormalizationError as exc:
+            return _mark_retryable(
+                database_path, job_id, exc.kind, now_epoch,
+                retry_delay_seconds, windows_committed,
+            )
+        except OSError:
+            return _mark_retryable(
+                database_path, job_id, "capture_unavailable", now_epoch,
+                retry_delay_seconds, windows_committed,
+            )
+        start_line = 1
+        start_ordinal = 0 if cursor_mode == _CURSOR_MODE_ORDINAL else None
 
     # 2. 预处理冻结 Capture；解析/读数失败不推进 cursor。
     try:
-        try:
-            windows = prepare_codex_capture(
-                job["capture_path"],
-                start_line=start_line,
-                soft_target_chars=soft_target_chars,
-            )
-        except FileNotFoundError:
-            # Keep existing Job paths and identities intact. An old junction or
-            # drive alias can vanish while its database and frozen file still exist.
-            from .project_paths import relocated_codex_capture
-
-            capture = relocated_codex_capture(database_path, job)
-            if capture is None:
-                raise
-            windows = prepare_codex_capture(
-                capture, start_line=start_line, soft_target_chars=soft_target_chars,
-            )
+        windows = prepare_codex_capture(
+            capture_path,
+            start_line=start_line,
+            start_ordinal=start_ordinal,
+            soft_target_chars=soft_target_chars,
+            cursor_mode=cursor_mode,
+        )
     except NormalizationError as exc:
         return _mark_retryable(
             database_path, job_id, exc.kind, now_epoch,
@@ -339,6 +413,18 @@ def run_once(
     # 3. 无可见消息：不调用模型、不提交 Window，直接 succeeded。
     if not windows:
         return _finish_succeeded(database_path, job_id, now_epoch, windows_committed)
+
+    if cursor_mode == _CURSOR_MODE_ORDINAL and any(
+        message.ordinal is None
+        for window in windows
+        for message in window.messages
+    ):
+        # A migrated session must never silently fall back to line numbers;
+        # leave the job for inspection or the migration tool.
+        return _mark_retryable(
+            database_path, job_id, "cursor_mode_mismatch", now_epoch,
+            retry_delay_seconds, windows_committed,
+        )
 
     # 4. 严格按返回顺序逐个 Window 串行处理。
     for window in windows:

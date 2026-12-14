@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS evidence (
     record_id       TEXT NOT NULL REFERENCES records(record_id),
     source_session_id TEXT NOT NULL,
     source_line     INTEGER NOT NULL,
+    source_ordinal  INTEGER,
     evidence_index  INTEGER NOT NULL,
     UNIQUE (record_id, evidence_index)
 );
@@ -78,6 +79,8 @@ CREATE TABLE IF NOT EXISTS review_items (
 CREATE TABLE IF NOT EXISTS session_cursor (
     source_session_id   TEXT PRIMARY KEY,
     consumed_through_line INTEGER NOT NULL,
+    consumed_through_ordinal INTEGER,
+    cursor_mode         TEXT NOT NULL DEFAULT 'line',
     window_run_id       TEXT NOT NULL,
     updated_at          TEXT NOT NULL
 );
@@ -115,6 +118,7 @@ CREATE TABLE IF NOT EXISTS window_commit_markers (
     record_count    INTEGER NOT NULL,
     review_item_count INTEGER NOT NULL,
     committed_through_line INTEGER NOT NULL,
+    committed_through_ordinal INTEGER,
     committed_at    TEXT NOT NULL
 );
 
@@ -132,6 +136,24 @@ def _default_id_factory() -> str:
     return str(uuid.uuid4())
 
 
+def _ensure_columns(conn: sqlite3.Connection) -> None:
+    """Additive migrations for databases created before the ordinal cursor."""
+    additions = (
+        ("evidence", "source_ordinal", "INTEGER"),
+        ("session_cursor", "consumed_through_ordinal", "INTEGER"),
+        ("session_cursor", "cursor_mode", "TEXT NOT NULL DEFAULT 'line'"),
+        ("window_commit_markers", "committed_through_ordinal", "INTEGER"),
+    )
+    tables = {table for table, _, _ in additions}
+    existing = {
+        table: {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        for table in tables
+    }
+    for table, column, definition in additions:
+        if column not in existing[table]:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+
+
 def initialize_database(database_path: str) -> None:
     """建立本阶段所需表、唯一键、外键与索引。"""
     conn = sqlite3.connect(database_path)
@@ -140,6 +162,7 @@ def initialize_database(database_path: str) -> None:
         # 否则 evidence.record_id -> records.record_id 形同虚设。
         conn.execute("PRAGMA foreign_keys = ON")
         conn.executescript(_SCHEMA_SQL)
+        _ensure_columns(conn)
     finally:
         conn.close()
 
@@ -237,6 +260,9 @@ def commit_window_result(
 
         # 3. Record + Evidence。as_of 按 Window 消息顺序找到该 Candidate
         #    引用的最后一条消息，原样使用其 timestamp，不解析时间格式。
+        ordinal_by_line = {
+            message.source_line: message.ordinal for message in window.messages
+        }
         record_ids: list[str] = []
         for candidate in validation.get("valid_candidates", []):
             candidate_index = candidate["index"]
@@ -265,10 +291,10 @@ def commit_window_result(
                 conn.execute(
                     "INSERT INTO evidence"
                     " (evidence_id, record_id, source_session_id, source_line,"
-                    "  evidence_index)"
-                    " VALUES (?, ?, ?, ?, ?)",
+                    "  source_ordinal, evidence_index)"
+                    " VALUES (?, ?, ?, ?, ?, ?)",
                     (new_id(), record_id, source_session_id, source_line,
-                     evidence_index),
+                     ordinal_by_line.get(source_line), evidence_index),
                 )
 
         # 4. ReviewItem：每条非法 Candidate 一个，状态固定 queued，
@@ -293,16 +319,27 @@ def commit_window_result(
                  _REVIEW_STATE, 0, now),
             )
 
-        # 5. Session cursor：写为 window.consumed_through_line。
+        # 5. Session cursor：同时写行号与 ordinal；cursor_mode 决定 worker
+        #    下一次使用哪个轴，旧行号冻结库在迁移前继续走 line。
         conn.execute(
             "INSERT INTO session_cursor"
-            " (source_session_id, consumed_through_line, window_run_id, updated_at)"
-            " VALUES (?, ?, ?, ?)"
+            " (source_session_id, consumed_through_line,"
+            "  consumed_through_ordinal, cursor_mode, window_run_id, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)"
             " ON CONFLICT(source_session_id) DO UPDATE SET"
             "   consumed_through_line = excluded.consumed_through_line,"
+            "   consumed_through_ordinal = excluded.consumed_through_ordinal,"
+            "   cursor_mode = excluded.cursor_mode,"
             "   window_run_id = excluded.window_run_id,"
             "   updated_at = excluded.updated_at",
-            (source_session_id, window.consumed_through_line, window_run_id, now),
+            (
+                source_session_id,
+                window.consumed_through_line,
+                window.consumed_through_ordinal,
+                window.cursor_mode,
+                window_run_id,
+                now,
+            ),
         )
 
         # 6. Model usage：白名单字段，缺失如实为 NULL。
@@ -352,12 +389,12 @@ def commit_window_result(
             "INSERT INTO window_commit_markers"
             " (window_run_id, project_id, source_session_id, record_ids_json,"
             "  review_item_ids_json, record_count, review_item_count,"
-            "  committed_through_line, committed_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "  committed_through_line, committed_through_ordinal, committed_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (window_run_id, project_id, source_session_id,
              json.dumps(record_ids), json.dumps(review_item_ids),
              len(record_ids), len(review_item_ids),
-             window.consumed_through_line, now),
+             window.consumed_through_line, window.consumed_through_ordinal, now),
         )
 
         conn.execute("COMMIT")

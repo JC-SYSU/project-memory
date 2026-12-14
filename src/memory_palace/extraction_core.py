@@ -19,7 +19,6 @@ v0.1 -> v0.2 变更（2026-09-10 实验驱动，见 docs/WORKER_TOOLCALL_UPGRADE
 from __future__ import annotations
 
 import json
-import os
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
@@ -86,7 +85,8 @@ class RuntimeConfig:
     def from_env(cls, environ: Mapping[str, str] | None = None) -> "RuntimeConfig":
         """四个环境变量全部必填、无默认值；缺失时抛安全错误码，只列缺失变量名。"""
         if environ is None:
-            environ = os.environ
+            from .provider import profile
+            environ = profile()
         missing = [name for name in _ENV_NAMES if not environ.get(name)]
         if missing:
             raise ExtractionCoreError(

@@ -8,7 +8,6 @@ import sqlite3
 from dataclasses import dataclass
 from os import PathLike
 from pathlib import Path
-from urllib.parse import quote
 
 from .rollout_io import RolloutDecoderUnavailable, open_rollout_text
 from .worker_orchestrator import initialize_worker_database
@@ -115,7 +114,7 @@ def read_session_metadata(session_jsonl_path: str | PathLike[str]) -> SessionMet
 
 
 def _read_only_uri(database_path: str) -> str:
-    return "file:" + quote(database_path, safe="/:") + "?mode=ro"
+    return Path(database_path).absolute().as_uri() + "?mode=ro"
 
 
 def validate_existing_database(database_path: str | PathLike[str]) -> None:

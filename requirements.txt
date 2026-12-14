@@ -1,3 +1,7 @@
-mcp
-pydantic
+mcp>=1.14.1,<2
+pydantic>=2,<3
 zstandard; python_version < "3.14"
+jieba==0.42.1
+setuptools<81
+tomlkit>=0.13,<1
+keyring>=25,<27

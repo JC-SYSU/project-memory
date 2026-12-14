@@ -12,3 +12,16 @@ imports/
 .env
 logs/
 state/
+# Release builds and per-user installation state
+**/target/
+**/build/
+.venv/
+.memory-palace/
+*.sqlite*
+*.bak-*
+*.zst
+*.pem
+*.p12
+.ruff_cache/
+# Store artwork from private builds is not part of the public reader.
+/apps/MemoryPalaceReader/ClientIcons/

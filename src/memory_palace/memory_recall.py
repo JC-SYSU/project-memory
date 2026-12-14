@@ -8,7 +8,7 @@
 """
 
 import sqlite3
-from urllib.parse import quote
+from pathlib import Path
 
 _VALID_STATUS_SCOPES = ("all", "active", "archived")
 
@@ -19,7 +19,7 @@ def _read_only_uri(database_path):
     quote 只编码路径段，避免路径中的 ? # % 被误当作 URI 参数；
     全程不带 write 标志与 immutable 标志。
     """
-    return "file:" + quote(database_path, safe="/:") + "?mode=ro"
+    return Path(database_path).absolute().as_uri() + "?mode=ro"
 
 
 def _score_chunks(chunks, title, summary):

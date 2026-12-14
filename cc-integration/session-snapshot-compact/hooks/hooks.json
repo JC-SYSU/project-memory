@@ -1,0 +1,4 @@
+{
+  "description": "Session snapshot compaction: answer session.compact with the transcript snapshot instead of a model summary",
+  "modules": ["./register.js"]
+}

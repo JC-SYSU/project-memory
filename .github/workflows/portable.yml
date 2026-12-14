@@ -1,0 +1,40 @@
+name: Portable installation
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      PYTHONUTF8: "1"
+      PYTHONPATH: src
+    steps:
+      - uses: actions/checkout@v4
+        if: runner.os == 'macOS'
+      - uses: actions/checkout@v4
+        if: runner.os != 'macOS'
+        with:
+          sparse-checkout: |
+            src
+            native
+            cc-integration
+            templates
+            scripts
+            tests
+            skills
+            docs
+            tools
+            prompts
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.txt pytest
+      - run: cargo build --release --locked --bins --manifest-path native/transcript/Cargo.toml
+      - run: cargo test --locked --manifest-path native/transcript/Cargo.toml
+      - run: cargo test --locked --manifest-path cc-integration/session-snapshot-compact/native/Cargo.toml
+      - run: python -m pytest tests cc-integration/tests -q
+      - run: python tests/isolated_install.py

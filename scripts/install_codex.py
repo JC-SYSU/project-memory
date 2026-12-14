@@ -183,4 +183,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(errors="backslashreplace")
-    raise SystemExit(main())
+    raise SystemExit("此入口已停用。请运行 scripts/install.py --client codex，核对预览后再加 --apply。")

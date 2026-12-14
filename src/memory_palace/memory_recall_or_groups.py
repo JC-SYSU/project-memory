@@ -5,12 +5,12 @@
 """
 
 import sqlite3
-from urllib.parse import quote
+from pathlib import Path
 
 
 def _read_only_uri(database_path):
     """只读 SQLite URI。"""
-    return "file:" + quote(database_path, safe="/:") + "?mode=ro"
+    return Path(database_path).absolute().as_uri() + "?mode=ro"
 
 
 def _score_chunks(chunks, title, summary):
@@ -29,6 +29,25 @@ def _score_chunks(chunks, title, summary):
             title_hits += 1
         occurrences += title.count(chunk) + summary.count(chunk)
     return True, title_hits, occurrences
+
+
+def normalize_query_groups(query_groups):
+    if not isinstance(query_groups, list) or len(query_groups) != 4:
+        raise ValueError("recall_or_groups_require_exactly_4_groups")
+    stripped_groups = []
+    seen_casefold = set()
+    for item in query_groups:
+        if not isinstance(item, str):
+            raise ValueError("recall_or_groups_all_must_be_strings")
+        text = item.strip()
+        if not text:
+            raise ValueError("recall_or_groups_empty_after_strip")
+        folded = text.casefold()
+        if folded in seen_casefold:
+            raise ValueError("recall_or_groups_duplicate_after_casefold")
+        seen_casefold.add(folded)
+        stripped_groups.append(text)
+    return stripped_groups
 
 
 def recall_memories_or_groups(
@@ -71,20 +90,7 @@ def recall_memories_or_groups(
     if status_scope not in ("all", "active", "archived"):
         raise ValueError("recall_invalid_status_scope")
     
-    # 校验每个 query_group
-    stripped_groups = []
-    seen_casefold = set()
-    for item in query_groups:
-        if not isinstance(item, str):
-            raise ValueError("recall_or_groups_all_must_be_strings")
-        s = item.strip()
-        if not s:
-            raise ValueError("recall_or_groups_empty_after_strip")
-        cf = s.casefold()
-        if cf in seen_casefold:
-            raise ValueError("recall_or_groups_duplicate_after_casefold")
-        seen_casefold.add(cf)
-        stripped_groups.append(s)
+    stripped_groups = normalize_query_groups(query_groups)
     
     # 准备每组的 chunks
     groups_chunks = []

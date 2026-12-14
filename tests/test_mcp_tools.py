@@ -37,6 +37,8 @@ class McpToolContractTests(unittest.TestCase):
                 "memory_upstream_check",
                 "memory_list_sessions",
                 "memory_read_session",
+                "memory_search_slices",
+                "memory_read_slice",
             },
         )
 

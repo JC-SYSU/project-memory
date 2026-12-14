@@ -5,12 +5,8 @@ then reads the file itself.  This keeps the tool result small enough for every
 client's output limit (Claude Code persists >25k-token results to disk, Codex
 truncates tool output to ~10k tokens), whatever the session size.
 
-Files live in ``/tmp/memory-palace-sessions/`` (``tempfile.gettempdir()`` on
-non-macOS).  macOS ``tmp_cleaner`` removes stale ``/tmp`` content; this module
-also deletes its own exports older than ``_TTL_SECONDS`` on every call, so
-cleanup never depends on the OS alone. On Windows, export confidentiality
-depends on the ACL inherited from the temp directory; POSIX mode bits do
-not establish a Windows ACL.
+Exports live in the per-user runtime and are swept on later exports.
+On Windows confidentiality depends on the ACL inherited from the user profile.
 
 Token counts are estimates (no tokenizer dependency): CJK characters x 0.72 +
 other characters / 2.5, fitted against o200k on local sessions (median error
@@ -21,7 +17,6 @@ from __future__ import annotations
 
 import os
 import re
-import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -58,8 +53,7 @@ def estimate_tokens(text: str) -> int:
 
 
 def export_directory() -> str:
-    base = "/tmp" if sys.platform == "darwin" and os.path.isdir("/tmp") else tempfile.gettempdir()
-    return os.path.join(base, "memory-palace-sessions")
+    return os.path.expanduser("~/.memory-palace-runtime/data/exports")
 
 
 @dataclass(slots=True)
@@ -151,7 +145,7 @@ def export_session(project: str, session_id: str) -> SessionExport:
     if not info.available:
         raise SessionBrowserError("session_unavailable")
     try:
-        messages = _load_messages(info.client, info.files)
+        messages = _load_messages(info.client, info.files, project=project, session_id=info.session_id)
     except (OSError, ValueError, UnicodeDecodeError):
         raise SessionBrowserError("session_unavailable") from None
     _summarize(info, messages)

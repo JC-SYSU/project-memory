@@ -9,7 +9,7 @@ import sqlite3
 import time
 from collections.abc import Callable
 from typing import Any
-from urllib.parse import quote
+from pathlib import Path
 
 try:
     import fcntl  # POSIX
@@ -24,10 +24,14 @@ from memory_palace.project_paths import (
     validate_existing_database,
 )
 from memory_palace.rollout_io import is_rollout_file_name
-from memory_palace.worker_orchestrator import recover_interrupted_jobs, run_once
+from memory_palace.worker_orchestrator import (
+    initialize_worker_database,
+    recover_interrupted_jobs,
+    run_once,
+)
 
 _POLL_SECONDS = 15
-_LOCK_PATH = os.path.expanduser("~/.codex/project-memory/.memory-palace/worker-drainer.lock")
+_LOCK_PATH = os.path.expanduser("~/.memory-palace-runtime/data/worker-drainer.lock")
 
 
 def _session_roots(sessions_root: str) -> list[str]:
@@ -74,7 +78,7 @@ def discover_project_databases(sessions_root: str) -> list[str]:
 
 
 def _read_only_uri(database_path: str) -> str:
-    return "file:" + quote(database_path, safe="/:") + "?mode=ro"
+    return Path(database_path).absolute().as_uri() + "?mode=ro"
 
 
 def _has_unfinished_jobs(database_path: str) -> bool:
@@ -144,6 +148,7 @@ def _run_loop(
     clock: Callable[[], float] = time.time,
     sleep: Callable[[float], None] = time.sleep,
     discover: Callable[[str], list[str]] = discover_project_databases,
+    prepare: Callable[[str], None] = initialize_worker_database,
     recover: Callable[..., Any] = recover_interrupted_jobs,
     run: Callable[..., dict[str, Any]] = run_once,
     pending: Callable[[str], bool] = _has_unfinished_jobs,
@@ -154,11 +159,21 @@ def _run_loop(
         if not acquired:
             return
 
+        prepared: set[str] = set()
         recovered: set[str] = set()
         idle_confirmed = False
         while True:
             databases = discover(sessions_root)
             for database_path in databases:
+                if database_path not in prepared:
+                    # Additive schema migration (ordinal cursor columns) before
+                    # any worker query touches the database.  A locked or
+                    # read-only database is skipped until the next pass.
+                    try:
+                        prepare(database_path)
+                    except (sqlite3.Error, OSError):
+                        continue
+                    prepared.add(database_path)
                 if database_path not in recovered:
                     recover(database_path, now_epoch=int(clock()))
                     recovered.add(database_path)
@@ -189,7 +204,17 @@ def main(argv: list[str] | None = None) -> int:
         help="Codex sessions root to scan for JSONL session metadata",
     )
     args = parser.parse_args(argv)
-    _run_loop(args.sessions_root)
+    def both_roots(root):
+        sources = [root, os.path.expanduser("~/.codex/sessions"),
+                   os.path.expanduser("~/.memory-palace-runtime/data/claude-pointers")]
+        return sorted({db for source in set(sources) for db in discover_project_databases(source)})
+
+    # Leave the queue intact while the user completes setup or unlocks the vault.
+    from memory_palace.provider import profile, NAMES
+    values = profile()
+    if not all(values.get(k) for k in NAMES):
+        return 0
+    _run_loop(args.sessions_root, discover=both_roots)
     return 0
 
 

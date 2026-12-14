@@ -15,7 +15,6 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import quote
 
 from .job_queue import JOB_STATES
 
@@ -75,7 +74,7 @@ class HealthReport:
 
 
 def _read_only_uri(database_path: Path) -> str:
-    return "file:" + quote(os.fspath(database_path), safe="/:") + "?mode=ro"
+    return Path(os.fspath(database_path)).absolute().as_uri() + "?mode=ro"
 
 
 def _connect(database_path: Path) -> sqlite3.Connection:

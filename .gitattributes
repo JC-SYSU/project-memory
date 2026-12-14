@@ -1,0 +1,8 @@
+*.sh text eol=lf
+*.zsh text eol=lf
+*.py text eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
+*.lock text eol=lf
+*.js text eol=lf
+*.swift text eol=lf

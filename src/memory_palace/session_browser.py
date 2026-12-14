@@ -23,10 +23,11 @@ import os
 import re
 import sqlite3
 from dataclasses import dataclass, field
-from urllib.parse import quote
+from pathlib import Path
 
 from .claude_code_transcript import CompileError, compile_visible_messages
 from .codex_normalizer import NormalizationError, normalize_capture
+from .fork_registry import load_fork_edge
 from .project_paths import ProjectPathError, project_paths_for_cwd, read_session_metadata
 from .rollout_io import ROLLOUT_SUFFIXES
 from .visible_text import clean_assistant_text, clean_user_text
@@ -121,13 +122,15 @@ def _cc_file_cwd(path: str) -> str | None:
 
 def _discover_claude_code(project: str) -> dict[str, list[str]]:
     found: dict[str, list[str]] = {}
-    for path in glob.glob(os.path.join(_cc_project_dir(project), "*.jsonl")):
+    pattern = (_cc_project_dir(project) if os.name != "nt" else
+               os.path.join(_home(), ".claude", "projects", "*"))
+    for path in glob.glob(os.path.join(pattern, "*.jsonl")):
         session_uuid = os.path.basename(path)[: -len(".jsonl")]
         if not _UUID.fullmatch(session_uuid):
             continue
         # The directory encoding is lossy (/, ., _ and - all become -), so the
         # recorded cwd decides membership.
-        if _cc_file_cwd(path) != project:
+        if os.path.normcase(_cc_file_cwd(path) or "") != os.path.normcase(project):
             continue
         found[session_uuid] = [path]
     return found
@@ -149,7 +152,7 @@ def _discover_codex(project: str) -> dict[str, list[str]]:
             meta = read_session_metadata(path)
         except ProjectPathError:
             continue
-        if meta.cwd != project:
+        if os.path.normcase(meta.cwd) != os.path.normcase(project):
             continue
         # Same segment can exist as live .jsonl and archived .zst; prefer plain.
         segment = os.path.basename(path)
@@ -168,7 +171,7 @@ def _palace_known_sessions(project: str) -> dict[str, str]:
     database = project_paths_for_cwd(project).database_path
     if not os.path.exists(database):
         return {}
-    uri = "file:" + quote(database, safe="/:") + "?mode=ro"
+    uri = Path(database).absolute().as_uri() + "?mode=ro"
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=2)
         try:
@@ -192,13 +195,27 @@ def _clean(role: str, text: str) -> str | None:
     return clean_user_text(text) if role == "user" else clean_assistant_text(text)
 
 
-def _load_messages(client: str, files: list[str]) -> list[Message]:
+def _load_messages(
+    client: str,
+    files: list[str],
+    *,
+    project: str,
+    session_id: str,
+) -> list[Message]:
     raw: list[tuple[str, str, str]] = []
+    edge = None
+    if client != "claude-code":
+        edge = load_fork_edge(
+            project_paths_for_cwd(project).state_directory, session_id
+        )
     for path in files:
         if client == "claude-code":
             raw.extend(compile_visible_messages(path))
         else:
-            raw.extend((m.timestamp, m.role, m.body) for m in normalize_capture(path))
+            raw.extend(
+                (m.timestamp, m.role, m.body)
+                for m in normalize_capture(path, fork_edge=edge)
+            )
     messages: list[Message] = []
     for timestamp, role, text in raw:
         cleaned = _clean(role, text)
@@ -240,7 +257,12 @@ def list_sessions(project: str, *, include_empty: bool = False) -> list[SessionI
     for info in _collect(project).values():
         if info.available:
             try:
-                _summarize(info, _load_messages(info.client, info.files))
+                _summarize(
+                    info,
+                    _load_messages(
+                        info.client, info.files, project=project, session_id=info.session_id
+                    ),
+                )
             except (OSError, NormalizationError, CompileError, UnicodeDecodeError):
                 info.available = False
                 info.unavailable_reason = "raw_transcript_unreadable"
@@ -312,7 +334,9 @@ def read_session(
     if not info.available:
         raise SessionBrowserError("session_unavailable")
     try:
-        messages = _load_messages(info.client, info.files)
+        messages = _load_messages(
+            info.client, info.files, project=project, session_id=info.session_id
+        )
     except (OSError, NormalizationError, CompileError, UnicodeDecodeError):
         raise SessionBrowserError("session_unavailable") from None
     _summarize(info, messages)

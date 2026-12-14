@@ -53,7 +53,9 @@ def session_head(path: str) -> tuple[str | None, str | None]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dry-run", action="store_true", help="只列清单，不入队不唤醒")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", dest="dry_run", action="store_true", default=True, help="默认只列统计")
+    mode.add_argument("--apply", dest="dry_run", action="store_false", help="确认入队并唤醒 worker")
     parser.add_argument(
         "--exclude-cwd", action="append", default=[],
         help="精确等于该 cwd 的会话不搬运（如 /home/user）",
@@ -111,6 +113,9 @@ def main(argv: list[str] | None = None) -> int:
         stats[key] = stats.get(key, 0) + 1
         rows.append((ts_now, path, sid, cwd, len(messages), chars, disposition, ""))
 
+    if args.dry_run:
+        print("stats:", stats)
+        return 0
     new_file = not os.path.lexists(MANIFEST)
     with open(MANIFEST, "a", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)

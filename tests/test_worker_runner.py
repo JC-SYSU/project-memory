@@ -21,6 +21,7 @@ class WorkerRunnerTests(unittest.TestCase):
             _run_loop(
                 tmp, lock_path=str(lock),
                 discover=lambda _: ["queue.db"] if not seen else [],
+                prepare=lambda _: None,
                 recover=lambda *_args, **_kwargs: None,
                 run=lambda path, **_kwargs: seen.append(path),
                 sleep=lambda _: None,

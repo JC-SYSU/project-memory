@@ -381,13 +381,22 @@ class AdmissionGateTests(unittest.TestCase):
     def _assert_rejected(self, disposition, transcript, cwd=None):
         self.assertTrue(disposition.startswith("ignored:"), disposition)
         self.assertEqual(self.calls, [])
-        self.assertFalse(os.path.lexists(os.path.join(cwd or self.project, ".memory-palace")))
+        if cwd is None:
+            self.assertFalse(os.path.lexists(os.path.join(self.project, ".memory-palace")))
         self.assertFalse(os.path.lexists(runner.MIRROR_ROOT))
 
     def test_temp_cwd_denied(self):
         path = write_transcript(self.project, [user_line("hi", entrypoint="cli")])
-        for denied in ("/private/tmp/x", "/tmp", "/tmp/x", "/var/folders/abc"):
-            self._assert_rejected(self._run(path, cwd=denied), path, cwd=denied)
+        if os.name == "nt":
+            denied_dirs = [tempfile.gettempdir(), os.path.join(tempfile.gettempdir(), "example")]
+        else:
+            denied_dirs = ["/tmp", "/tmp/x", os.path.join("/private", "tmp", "x"), "/var/tmp/example"]
+        for denied in denied_dirs:
+            # A shared system temp directory may already have a store.
+            from unittest.mock import patch
+            with patch.object(runner, "ensure_project_state") as init:
+                self._assert_rejected(self._run(path, cwd=denied), path, cwd=denied)
+                init.assert_not_called()
 
     def test_sdk_entrypoint_denied_all_variants(self):
         for ep in ("sdk-py", "sdk-cli", "sdk-ts"):

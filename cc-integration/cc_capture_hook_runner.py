@@ -5,8 +5,8 @@ CC 侧独立接入（蓝图 §1.2：独立 Source Adapter + 独立 Hook，不反
   ensure_project_state / get_job —— 全部按既有冻结契约调用，不修改任何宫殿文件；
 - 事件身份独立：SHA256(["claude-code-v0.1", session_id, 事件描述符, 可见消息数])；
   可见数不变的重放是 duplicate，增长才产生新 Job；
-- SessionEnd 按用户裁决先睡 10s 再二次编译取消息更多的一份（官方文档：转写异步落盘）；
-- 指针文件 ~/.claude/memory-palace-sessions/<session_id>.jsonl（单行 session_meta）
+- SessionEnd 按用户裁决先睡 2s 再二次编译取消息更多的一份（官方文档：转写异步落盘）；
+- 指针文件 ~/.memory-palace-runtime/data/claude-pointers/<session_id>.jsonl（单行 session_meta）
   让未修改的 W04 Drainer 以 --sessions-root 该目录即可发现本项目库；
 - 唤醒 Drainer 时继承当前进程环境（2026-09-10 裁决：环境变量是模型配置的唯一
   事实源，env 文件已退役；PROJECT_MEMORY_* 四变量必须预先注入派生链环境）；
@@ -31,7 +31,7 @@ PALACE_SRC = os.path.abspath(os.path.join(_INTEGRATION_DIR, "..", "src"))
 DRAINER_PATH = os.path.join(PALACE_SRC, "memory_palace_worker_runner.py")
 MIRROR_ROOT = os.environ.get(
     "CC_MEMORY_MIRROR_ROOT",
-    os.path.expanduser("~/.claude/memory-palace-sessions"),
+    os.path.expanduser("~/.memory-palace-runtime/data/claude-pointers"),
 )
 SESSIONEND_TAIL_WAIT_SECONDS = 2
 _RUNTIME_ENV_KEYS = (
@@ -70,6 +70,10 @@ _SDK_ENTRYPOINT_PREFIX = "sdk-"
 
 
 def _cwd_denied(cwd: str) -> bool:
+    if os.name == "nt":
+        temp = os.path.normcase(os.path.abspath(tempfile.gettempdir()))
+        name = os.path.normcase(os.path.abspath(cwd))
+        return name == temp or name.startswith(temp + os.sep)
     return cwd == "/tmp" or cwd.startswith(_TEMP_CWD_PREFIXES)
 
 
@@ -175,6 +179,8 @@ def _write_pointer(source_session_id: str, cwd: str, timestamp: str) -> None:
     os.makedirs(MIRROR_ROOT, exist_ok=True)
     # 指针文件名只用原始 CC session_id：同一会话的多个事件共享一行稳定内容。
     session_uuid = source_session_id.split(":", 1)[-1]
+    if not session_uuid or any(c in session_uuid for c in ("/", chr(92), ":")):
+        raise HookInputError("invalid_session_id")
     pointer_path = os.path.join(MIRROR_ROOT, f"{session_uuid}.jsonl")
     tmp_fd, tmp_path = tempfile.mkstemp(prefix="pointer_", dir=MIRROR_ROOT)
     try:

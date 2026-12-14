@@ -8,7 +8,6 @@ Completions requests; callers gate it behind an explicit confirmation.
 from __future__ import annotations
 
 import json
-import os
 import urllib.error
 import urllib.request
 from collections.abc import Callable
@@ -62,11 +61,13 @@ class ProbeResult:
 
 
 def load_config() -> UpstreamConfig:
-    effort = os.environ.get("PROJECT_MEMORY_REASONING_EFFORT", "").strip()
+    from .provider import profile
+    values = profile()
+    effort = values.get("PROJECT_MEMORY_REASONING_EFFORT", "").strip()
     return UpstreamConfig(
-        base_url=os.environ.get("PROJECT_MEMORY_BASE_URL", "").strip(),
-        api_key=os.environ.get("PROJECT_MEMORY_API_KEY", "").strip(),
-        model=os.environ.get("PROJECT_MEMORY_MODEL", "").strip(),
+        base_url=values.get("PROJECT_MEMORY_BASE_URL", "").strip(),
+        api_key=values.get("PROJECT_MEMORY_API_KEY", "").strip(),
+        model=values.get("PROJECT_MEMORY_MODEL", "").strip(),
         effort=effort or DEFAULT_EFFORT,
     )
 

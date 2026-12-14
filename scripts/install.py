@@ -1,280 +1,457 @@
 #!/usr/bin/env python3
-"""One-shot installer: repo location, Python deps, Codex and Claude Code integration.
-
-Usage:
-  python3 scripts/install.py            # dry run: print everything that would happen
-  python3 scripts/install.py --apply    # run it
-
-Steps, in order:
-  1. Detect the clients: `codex` and `claude` on PATH.
-  2. Repo location. The standard place is ~/.codex/memory-palace/ when Codex
-     is installed, otherwise ~/.claude/memory-palace/. A repo elsewhere is
-     copied there in full (.git, uncommitted changes and all), every file is
-     compared by SHA-256, the old copy is deleted, and the installer re-runs
-     from the new place. --keep-location skips this and registers in place.
-  3. pip install -r requirements.txt, then an import check.
-  4. Codex (if present): install_codex.py merges hooks.json and config.toml.
-  5. Claude Code (if present): install_claude.py merges ~/.claude/settings.json
-     hooks and ~/.claude.json mcpServers.
-  6. continue-session skill copied into ~/.codex/skills and/or ~/.claude/skills
-     (--no-skill to skip); session-read routing hook for Claude Code
-     (--no-route-hook to skip; needs jq).
-
-Every config file is backed up before writing and re-parsed after; a parse
-failure restores the backup.
-"""
+"""Install a versioned per-user release. Without --apply this only inspects the plan."""
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import os
+from pathlib import Path
+import platform
 import shutil
 import subprocess
 import sys
-from pathlib import Path
+import tempfile
+import uuid
 
-SOURCE = Path(__file__).resolve().parents[1]
+sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-
-import install_claude  # noqa: E402
-import install_codex  # noqa: E402
-
-SKILL = "continue-session"
-EXECUTABLES = (
-    "cc-integration/cc_memory_palace_recall_wrapper.zsh",
-    "cc-integration/cc_session_start_reminder.zsh",
-    "cc-integration/route_session_read.sh",
+from palace_layout import (
+    APP,
+    CC_BUILDER,
+    CX_HOOK,
+    ENV_NAMES as ENV_NAMES,
+    MOD,
+    SOURCE,
+    detect,
+    exe,
+    links,
+    load,
+    python_at,
+    root,
 )
-ENV_NAMES = (
-    "PROJECT_MEMORY_API_KEY",
-    "PROJECT_MEMORY_BASE_URL",
-    "PROJECT_MEMORY_MODEL",
-    "PROJECT_MEMORY_REASONING_EFFORT",
-)
+from palace_config import atomic, commit, dump, plan_configs, rollback, validate_links
 
 
-def detect() -> tuple[bool, bool]:
-    return shutil.which("codex") is not None, shutil.which("claude") is not None
+def standard_location(home, has_codex=None):
+    return root(home)
 
 
-def standard_location(home: Path, has_codex: bool) -> Path:
-    return home / (".codex" if has_codex else ".claude") / "memory-palace"
-
-
-def _manifest(root: Path) -> dict[str, tuple]:
-    """Relative path -> (kind, size, sha256 | link target) for every entry under root."""
-    out: dict[str, tuple] = {}
-    for dirpath, dirnames, filenames in os.walk(root):
-        for name in dirnames + filenames:
-            path = Path(dirpath) / name
-            rel = str(path.relative_to(root))
-            if path.is_symlink():
-                out[rel] = ("link", os.readlink(path))
-            elif path.is_dir():
-                out[rel] = ("dir",)
-            else:
-                digest = hashlib.sha256(path.read_bytes()).hexdigest()
-                out[rel] = ("file", path.stat().st_size, digest)
-    return out
-
-
-def relocate(source: Path, target: Path, apply: bool) -> tuple[list[str], bool]:
-    """Move the repo to target (copy, verify, delete source). Returns (messages, moved)."""
-    source = source.resolve()
-    if target.exists() and source.samefile(target):
-        return [f"location: repo already at {target}"], False
-    if target.exists():
-        raise SystemExit(
-            f"location: {target} already exists and is a different directory. "
-            f"Keep one copy: delete or rename one of {target} and {source}, then re-run "
-            f"(or pass --keep-location to register {source} where it is)."
-        )
-    if target.resolve().is_relative_to(source):
-        raise SystemExit(f"location: {target} is inside {source}; pass --keep-location")
-    if Path(sys.executable).resolve().is_relative_to(source):
-        raise SystemExit(
-            f"location: the running interpreter {sys.executable} lives inside {source}; "
-            "moving the repo would delete it. Use an interpreter outside the repo, "
-            "or pass --keep-location."
-        )
-    plan = [
-        f"location: repo is at {source}; standard location is {target}",
-        f"location: {'copying' if apply else 'would copy'} the whole repo (including .git and "
-        f"uncommitted changes) to {target}, compare every file by SHA-256, then delete {source}",
+def payload(options):
+    patterns = [
+        "requirements.txt",
+        "LICENSE",
+        "src/*.py",
+        "src/memory_palace/*.py",
+        "src/prompts/*.txt",
+        "scripts/*.py",
+        "tools/migrate_ordinal_cursors.py",
+        "native/transcript/Cargo.*",
+        "native/transcript/src/**/*.rs",
+        "skills/continue-session/SKILL.md",
+        "skills/continue-session/agents/*.yaml",
+        "docs/*.md",
+        "INSTALL*.md",
+        "README*.md",
     ]
-    if not apply:
-        return plan + ["location: the commands below are shown with the new location"], False
-    target.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copytree(source, target, symlinks=True)
-    if _manifest(source) != _manifest(target):
-        shutil.rmtree(target)
-        raise SystemExit(f"location: copy to {target} did not match the original; "
-                         f"removed the copy, {source} is unchanged")
-    shutil.rmtree(source)
-    return plan + [f"location: moved to {target}; {source} deleted"], True
+    if "claude" in options["clients"]:
+        mod = "cc-integration/" + MOD + "/"
+        patterns += ["cc-integration/*.py"] + [
+            mod + p
+            for p in (
+                ".claude-plugin/plugin.json",
+                "LICENSE",
+                "README.md",
+                "hooks/*.js",
+                "hooks/hooks.json",
+                "native/Cargo.*",
+                "native/src/*.rs",
+            )
+        ]
+    if options["app"]:
+        patterns += [
+            "apps/MemoryPalaceReader/" + p
+            for p in (
+                "*.swift",
+                "Handoff.c",
+                "Engine.h",
+                "Info.plist",
+                "build.sh",
+                "NativeTranscript/*.swift",
+                "NativeTranscript/Native.h",
+                "Rendering/*",
+                "AppIcons/MemoryPalace.icon/**/*",
+            )
+        ]
+    for pattern in patterns:
+        for f in sorted(SOURCE.glob(pattern)):
+            if f.name == ".DS_Store" or not f.is_file():
+                continue
+            if f.is_symlink() or not f.resolve().is_relative_to(SOURCE):
+                raise ValueError(f"发布源文件是链接或位于仓库外 {f}")
+            yield f.relative_to(SOURCE), hashlib.sha256(f.read_bytes()).hexdigest()
 
 
-def ensure_executable(repo: Path, apply: bool) -> list[str]:
-    """Zip downloads lose the exec bit; hooks and the MCP wrapper are run directly."""
-    missing = [rel for rel in EXECUTABLES if not os.access(repo / rel, os.X_OK)]
-    if not missing:
-        return []
-    if not apply:
-        return [f"chmod: would add +x to {', '.join(missing)}"]
-    for rel in missing:
-        path = repo / rel
-        path.chmod(path.stat().st_mode | 0o111)
-    return [f"chmod: added +x to {', '.join(missing)}"]
+def release_id(files, options):
+    return hashlib.sha256(
+        dump(
+            [
+                [(str(k), v) for k, v in files.items()],
+                options,
+                platform.machine(),
+                sys.platform,
+                list(sys.version_info[:2]),
+            ]
+        )
+    ).hexdigest()[:16]
 
 
-def _same_tree(a: Path, b: Path) -> bool:
-    return a.is_dir() and b.is_dir() and _manifest(a) == _manifest(b)
-
-
-def install_skill(repo: Path, skill_dirs: list[Path], apply: bool) -> list[str]:
-    """Copy skills/continue-session into each skills dir; dirs that resolve to one path count once."""
-    source = repo / "skills" / SKILL
-    messages: list[str] = []
-    seen: set[Path] = set()
-    for skills in skill_dirs:
-        real = skills.resolve()
-        if real in seen:
-            messages.append(f"skill: {skills} is the same directory as one above, skipped")
-            continue
-        seen.add(real)
-        dest = skills / SKILL
-        if dest.exists():
-            if _same_tree(source, dest):
-                messages.append(f"skill: {dest} already up to date")
-            else:
-                messages.append(f"skill: {dest} exists and differs from the repo copy, left alone "
-                                "(delete it and re-run to update)")
-            continue
-        if not apply:
-            messages.append(f"skill: would copy {SKILL} to {dest}")
-            continue
-        skills.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(source, dest)
-        messages.append(f"skill: copied {SKILL} to {dest}")
-    return messages
-
-
-def pip_install(repo: Path, apply: bool) -> list[str]:
-    if not apply:
-        return ["deps: would run pip install -r requirements.txt"]
+def checked(args, *, env=None, cwd=None, timeout=1200):
+    # Avoid forwarding provider config, command lines and install URLs to agent logs.
     result = subprocess.run(
-        [sys.executable, "-m", "pip", "install", "-q", "-r", str(repo / "requirements.txt")]
+        list(map(str, args)), cwd=cwd, env=env, timeout=timeout, capture_output=True
     )
-    if result.returncode != 0:
-        raise SystemExit("pip install failed, stopping before any configuration change")
-    return ["deps: installed from requirements.txt"]
-
-
-def import_check(repo: Path, apply: bool) -> list[str]:
-    probe = (
-        "import memory_palace.worker_orchestrator, memory_palace.extraction_core, "
-        "memory_palace.segmenter, mcp"
-    )
-    if not apply:
-        return ["imports: would verify core package imports (PYTHONPATH=src)"]
-    env = {**os.environ, "PYTHONPATH": str(repo / "src")}
-    result = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True)
-    if result.returncode != 0:
-        raise SystemExit(
-            "core package import check failed:\n" + result.stderr.decode("utf-8", "replace")
+    if result.returncode:
+        raise ValueError(
+            f"{Path(args[0]).name} {args[1]} 失败 (exit {result.returncode})。请按 INSTALL.zh-CN.md 的依赖与构建排查步骤操作。"
         )
-    return ["imports: core package imports OK"]
 
 
-def check_env() -> list[str]:
-    """Warn on missing model-service env vars; extraction fails without them."""
-    missing = [name for name in ENV_NAMES if not os.environ.get(name)]
-    if not missing:
-        return ["env: 四个 PROJECT_MEMORY_* 变量均已设置"]
-    return [
-        "env: 警告，以下变量在当前进程环境中缺失（抽取任务会失败）："
-        + ", ".join(missing)
-        + "；配置方法见 INSTALL.md「环境变量」"
-    ]
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+def build(release, options, files):
+    release.mkdir(mode=0o700, parents=True)
+    for rel, expected in files.items():
+        dst = release / rel
+        dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        shutil.copyfile(SOURCE / rel, dst)
+        if hashlib.sha256(dst.read_bytes()).hexdigest() != expected:
+            raise ValueError(f"复制时源文件变化 {rel}")
+    print("准备独立 Python 环境和依赖…", flush=True)
+    checked([sys.executable, "-I", "-m", "venv", release / "venv"])
+    py = python_at(release)
+    checked(
+        [
+            py,
+            "-I",
+            "-m",
+            "pip",
+            "install",
+            "--disable-pip-version-check",
+            "-r",
+            release / "requirements.txt",
+        ]
     )
-    parser.add_argument("--apply", action="store_true", help="actually install (default: dry-run)")
-    parser.add_argument("--keep-location", action="store_true",
-                        help="register the repo where it is instead of moving it to the standard location")
-    parser.add_argument("--no-skill", action="store_true", help="do not copy the continue-session skill")
-    parser.add_argument("--no-route-hook", action="store_true",
-                        help="do not register the Claude Code session-read routing hook")
-    parser.add_argument("--hooks-path", type=Path, default=None, help="Codex hooks.json (default ~/.codex/hooks.json)")
-    parser.add_argument("--config-path", type=Path, default=None, help="Codex config.toml (default ~/.codex/config.toml)")
-    args = parser.parse_args()
+    checked([py, "-I", "-m", "pip", "check"])
+    print("构建锁定依赖的 Rust 后端和压缩组件…", flush=True)
+    (release / "bin").mkdir()
+    with tempfile.TemporaryDirectory(prefix="compile-", dir=release.parent) as temp:
+        for module, binaries in [
+            (
+                "native/transcript",
+                ["snapshot-backend"]
+                + ([CX_HOOK] if "codex" in options["clients"] else []),
+            ),
+            (
+                "cc-integration/" + MOD + "/native",
+                [CC_BUILDER] if "claude" in options["clients"] else [],
+            ),
+        ]:
+            if not binaries:
+                continue
+            cmd = ["cargo", "build", "--locked", "--release", "--target-dir", temp]
+            for name in binaries:
+                cmd.extend(["--bin", name])
+            checked(cmd, cwd=release / module)
+            for name in binaries:
+                dest = exe(release, name)
+                shutil.copy2(Path(temp) / "release" / dest.name, dest)
+        if options["app"]:
+            print("本机编译淘记记，使用本地签名。", flush=True)
+            env = dict(os.environ, BUILD_DIR=str(Path(temp) / "reader"))
+            checked(["sh", release / "apps/MemoryPalaceReader/build.sh"], env=env)
+            shutil.copytree(Path(temp) / "reader" / APP, release / APP)
+            checked(["codesign", "--verify", "--deep", "--strict", release / APP])
+    activate_python(release)
+    from palace_check import smoke
 
-    home = Path.home()
-    has_codex, has_claude = detect()
-    if not (has_codex or has_claude):
-        raise SystemExit("clients: neither `codex` nor `claude` is on PATH; install at least one first")
-    profile = "B" if has_codex and has_claude else ("A" if has_codex else "C")
-    messages = [f"clients: codex={'yes' if has_codex else 'no'}, claude={'yes' if has_claude else 'no'} "
-                f"-> profile {profile}"]
+    smoke(release, options)
+    atomic(release / "ready.json", dump({str(k): v for k, v in files.items()}))
 
-    repo = SOURCE
-    if args.keep_location:
-        messages.append(f"location: --keep-location, registering {SOURCE} in place")
-    else:
-        target = standard_location(home, has_codex)
-        moved_msgs, moved = relocate(SOURCE, target, args.apply)
-        messages += moved_msgs
-        if moved:
-            print("\n".join(messages), flush=True)
-            print(f"\nre-running the installer from {target} (if your shell is in the old "
-                  f"directory, cd {target})\n", flush=True)
-            script = target / "scripts" / "install.py"
-            os.chdir(target)
-            os.execv(sys.executable, [sys.executable, str(script), *sys.argv[1:]])
-        repo = target
 
-    messages += pip_install(SOURCE, args.apply)
-    messages += import_check(SOURCE, args.apply)
-    messages += check_env()
-    messages += ensure_executable(SOURCE, args.apply)
+def activate_python(release):
+    # Only the installer needs tomlkit. Resolve it from the managed venv,
+    # without installing anything into the interpreter running the agent.
+    py = python_at(release)
+    packages = subprocess.check_output(
+        [
+            py,
+            "-I",
+            "-X",
+            "utf8",
+            "-c",
+            "import sysconfig;print(sysconfig.get_path('purelib'))",
+        ],
+        timeout=15,
+        encoding="utf-8",
+    ).strip()
+    sys.path.insert(0, packages)
 
-    skill_dirs: list[Path] = []
-    if has_codex:
-        install_codex.TEMPLATES = SOURCE / "templates"
-        install_codex.REPO = repo
-        install_codex.HOOKS = args.hooks_path or home / ".codex" / "hooks.json"
-        install_codex.CONFIG = args.config_path or home / ".codex" / "config.toml"
-        hook_msgs, _ = install_codex.merge_hooks(args.apply)
-        messages += hook_msgs
-        messages += install_codex.merge_config(args.apply)
-        skill_dirs.append(home / ".codex" / "skills")
-    if has_claude:
-        messages += install_claude.install(
-            SOURCE / "templates", repo, sys.executable, home, args.apply,
-            route_hook=not args.no_route_hook,
+
+def check_root(base):
+    for path in (
+        base,
+        base / "releases",
+        base / "backups",
+        base / "data",
+        base / "installed.json",
+    ):
+        if path.is_symlink() or (
+            os.path.lexists(path)
+            and path.resolve() != path.parent.resolve() / path.name
+        ):
+            raise ValueError(f"运行目录不能是外部链接 {path}")
+        if path.exists() and os.name != "nt":
+            st = path.stat()
+            if st.st_uid != os.getuid() or st.st_mode & 0o077:
+                raise ValueError(
+                    f"请核对私有目录的所有者及权限 {path}，目录应为 700，文件应为 600"
+                )
+    if (
+        base.exists()
+        and not (base / "installed.json").exists()
+        and any(base.iterdir())
+        and not (base / ".managed").is_file()
+    ):
+        raise ValueError(f"独立目录已被占用，拒绝接管 {base}")
+
+
+@contextlib.contextmanager
+def install_lock(base):
+    base.mkdir(mode=0o700, exist_ok=True)
+    lock = base / ".installing"
+    try:
+        lock.mkdir()
+    except FileExistsError:
+        raise ValueError(
+            f"存在安装锁 {lock}，确认没有并行安装或未完成的配置变更后再处理"
         )
-        skill_dirs.append(home / ".claude" / "skills")
-    if not args.no_skill:
-        messages += install_skill(SOURCE, skill_dirs, args.apply)
+    try:
+        (base / ".managed").touch(mode=0o600, exist_ok=True)
+        yield
+    finally:
+        lock.rmdir()
 
-    print("\n".join(messages))
-    if not args.apply:
-        print("\nRun with --apply to install.")
+
+def selected(args, previous):
+    detected = detect()
+    chosen = [k for k, present in zip(("codex", "claude"), detected) if present]
+    if args.client != "auto":
+        chosen = ["codex", "claude"] if args.client == "both" else [args.client]
+    if not chosen:
+        raise ValueError(
+            "未检测到客户端。请安装一个客户端，或指定 --client codex / claude / both。"
+        )
+    if previous:
+        chosen = [
+            c
+            for c in ("codex", "claude")
+            if c in chosen or c in previous["options"]["clients"]
+        ]
+    return dict(
+        clients=chosen,
+        app=sys.platform == "darwin" and not args.no_app,
+        skill=not args.no_skill,
+        route=not args.no_route_hook,
+    )
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    op = p.add_mutually_exclusive_group()
+    for flag in ("apply", "check", "activate-codex", "rollback"):
+        op.add_argument("--" + flag, action="store_true")
+    p.add_argument(
+        "--client", choices=["auto", "codex", "claude", "both"], default="auto"
+    )
+    p.add_argument("--no-app", action="store_true")
+    p.add_argument("--no-skill", action="store_true")
+    p.add_argument("--no-route-hook", action="store_true")
+    args = p.parse_args()
+    if sys.version_info < (3, 11):
+        raise ValueError("请安装 Python 3.11 或更新版本并使用该解释器重试")
+    home = Path.home().resolve()
+    base = root(home)
+    check_root(base)
+    previous = load(base / "installed.json")
+    if previous:
+        if (
+            previous.get("schema") != 1
+            or (base / previous["release"]).resolve().parent != base / "releases"
+            or not (base / previous["release"] / "ready.json").is_file()
+            or Path(previous["journal"]).name != previous["journal"]
+            or not previous["journal"].isalnum()
+        ):
+            raise ValueError(
+                "安装记录不完整或目录异常，请核对 installed.json 与 backups"
+            )
+        for client, var in (("codex", "CODEX_HOME"), ("claude", "CLAUDE_CONFIG_DIR")):
+            if (
+                client in previous["options"]["clients"]
+                and os.environ.get(var)
+                and Path(os.environ[var]).resolve() != home / ("." + client)
+            ):
+                raise ValueError(f"{var} 指向非标准用户目录，请核对环境")
+
+    if args.rollback or args.check or args.activate_codex:
+        if not previous:
+            raise ValueError("没有已安装版本。先预览，再执行 --apply")
+        release = base / previous["release"]
+        options = previous["options"]
+        if args.rollback:
+            with install_lock(base):
+                activate_python(release)
+                rollback(home, previous)
+            return 0
+        from palace_check import doctor, require_trust, smoke
+
+        if args.check:
+            return doctor(home, release, options)
+        if "codex" not in options["clients"]:
+            raise ValueError("未安装 Codex 集成")
+        with install_lock(base):
+            validate_links(
+                home, links(home, release, options), links(home, release, options)
+            )
+            activate_python(release)
+            if plan_configs(home, options):
+                raise ValueError("注册不完整，先检查 --check")
+            smoke(release, options)
+            require_trust(home, options)
+            changes = plan_configs(home, options, activate=True, render=True)
+            if any(path != home / ".codex/config.toml" for path in changes):
+                raise ValueError("信任核对期间配置已变化，请重新检查")
+            commit(home, options, release, changes, previous, activated=True)
+        print("请完整退出并重开 Codex，然后按 --check 指引验证 /compact")
         return 0
-    print("\n下一步：python3 scripts/setup_env.py   # 填写模型服务环境变量（只问 URL/Key）并自动做连通性测试")
-    if has_codex:
-        print("Codex：hooks 写入后需要重新信任（GUI 设置 → 钩子，或 TUI /hooks），再用 codex mcp list 确认。")
-    if has_claude:
-        print("Claude Code：新开一个会话生效（resume 的会话沿用旧工具列表），"
-              "用 claude mcp get memory-palace-recall 确认 Connected。")
-    print("然后参考 INSTALL.md 6.5 扫描历史会话入队。")
-    return 0
+
+    options = selected(args, previous)
+    clients = options["clients"]
+    for client, var in (("codex", "CODEX_HOME"), ("claude", "CLAUDE_CONFIG_DIR")):
+        if (
+            client in clients
+            and os.environ.get(var)
+            and Path(os.environ[var]).resolve() != home / ("." + client)
+        ):
+            raise ValueError(
+                f"{var} 指向非默认目录。当前版本只支持标准客户端目录，请使用对应用户的默认配置环境。"
+            )
+    files = dict(payload(options))
+    release = base / "releases" / release_id(files, options)
+    desired = links(home, release, options)
+    old = (
+        links(home, base / previous["release"], previous["options"]) if previous else {}
+    )
+    if old.keys() - desired.keys():
+        raise ValueError("上次安装含本次要跳过的组件，请保持原选项或先回退")
+    print(
+        "安装对象", ", ".join(clients), "  独立目录", base, "\n源目录保持不变", SOURCE
+    )
+    print("淘记记", "本地构建" if options["app"] else "跳过。不会下载或构建 GUI")
+    for key, value in desired.items():
+        print("软链", key, "→", value)
+    validate_links(home, desired, old)
+    changes = plan_configs(home, options)
+    for path in changes:
+        print("合并配置", path)
+    print(
+        "依赖检查",
+        "Python",
+        platform.python_version(),
+        "Cargo",
+        shutil.which("cargo") or "缺失",
+    )
+    if os.name == "nt":
+        print(
+            "Windows 需 Rust MSVC 工具链与 Visual Studio Build Tools 的「使用 C++ 的桌面开发」和 Windows SDK。"
+        )
+    if not args.apply:
+        print(
+            "预览完成。使用同样选项加 --apply 安装。历史回填和真实模型测试需另行选择。"
+        )
+        return 0
+    if not shutil.which("cargo") and not (release / "ready.json").exists():
+        raise ValueError(
+            "未找到 Cargo。请在 rustup.rs 安装稳定版 Rust，重开终端运行 cargo --version。"
+        )
+    if options["app"] and not shutil.which("xcrun"):
+        raise ValueError(
+            "淘记记需要 macOS 15+ 和 Xcode。安装并首次打开 Xcode，完成引导后重试。"
+        )
+    with install_lock(base):
+        if previous != load(base / "installed.json"):
+            raise ValueError("安装状态已变化，请重试")
+        (base / "data").mkdir(mode=0o700, exist_ok=True)
+        # Test symlink permission before downloading dependencies or building.
+        from palace_config import set_link
+
+        test_link = base / (".probe-" + uuid.uuid4().hex)
+        set_link(test_link, base / "data", None)
+        test_link.unlink()
+        if (
+            release.is_symlink()
+            or release.resolve().parent != (base / "releases").resolve()
+        ):
+            raise ValueError("版本路径不能是软链")
+        if not (release / "ready.json").exists():
+            if release.exists():
+                raise ValueError(f"存在未完成构建，请将其移到备份位置 {release}")
+            try:
+                build(release, options, files)
+            except BaseException:
+                if release.exists():
+                    release.rename(release.with_name("failed-" + uuid.uuid4().hex))
+                raise
+        else:
+            activate_python(release)
+            for rel, digest in files.items():
+                if hashlib.sha256((release / rel).read_bytes()).hexdigest() != digest:
+                    raise ValueError(f"本地程序被改动，请先备份 {release / rel}")
+            from palace_check import smoke
+
+            smoke(release, options)
+        changes = plan_configs(home, options, render=True)
+        if previous.get("activated"):
+            from palace_check import require_trust
+
+            require_trust(home, options)
+        commit(home, options, release, changes, previous)
+    from palace_check import doctor
+
+    status = doctor(home, release, options, run_smoke=False)
+    return 1 if status == 1 else 0
 
 
 if __name__ == "__main__":
+    if os.name != "nt":
+        os.umask(0o077)
     sys.stdout.reconfigure(errors="backslashreplace")
-    raise SystemExit(main())
+    try:
+        raise SystemExit(main())
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        AttributeError,
+        ImportError,
+        subprocess.SubprocessError,
+    ) as exc:
+        print(
+            "[STOP]",
+            str(exc)
+            if isinstance(exc, (ValueError, OSError, ImportError))
+            else type(exc).__name__,
+            "请核对安装指南和上面的路径。",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)

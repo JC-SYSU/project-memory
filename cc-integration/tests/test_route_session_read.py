@@ -1,19 +1,18 @@
-"""route_session_read.sh: deny raw transcript reads, allow everything else, honour dev dirs."""
+"""route_session_read.py: deny raw transcript reads, allow everything else, honour dev dirs."""
 
 from __future__ import annotations
 
 import json
 import os
-import shutil
+import sys
 import subprocess
 import unittest
 
-HOOK = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "route_session_read.sh")
+HOOK = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "route_session_read.py")
 HOME = "/Users/example"
 UUID = "abcdef12-1234-1234-1234-123456789abc"
 
 
-@unittest.skipUnless(shutil.which("jq"), "jq not installed")
 class RouteSessionReadTests(unittest.TestCase):
     def _decision(self, tool: str, tool_input: dict, cwd: str = HOME, dev_dirs: str | None = None) -> str:
         env = dict(os.environ)
@@ -21,7 +20,7 @@ class RouteSessionReadTests(unittest.TestCase):
         if dev_dirs is not None:
             env["MEMORY_PALACE_DEV_DIRS"] = dev_dirs
         result = subprocess.run(
-            ["/bin/bash", HOOK],
+            [sys.executable, HOOK],
             input=json.dumps({"tool_name": tool, "tool_input": tool_input, "cwd": cwd}),
             capture_output=True, text=True, env=env, check=True,
         )
@@ -62,7 +61,7 @@ class RouteSessionReadTests(unittest.TestCase):
 
     def test_dev_dirs_exempt_only_listed_trees(self) -> None:
         raw = {"command": f"cat ~/.claude/projects/-Users-example/{UUID}.jsonl"}
-        dev = f"{HOME}/project-memory:{HOME}/other/"
+        dev = f"{HOME}/project-memory{os.pathsep}{HOME}/other/"
         self.assertEqual(self._decision("Bash", raw, cwd=f"{HOME}/project-memory", dev_dirs=dev), "allow")
         self.assertEqual(self._decision("Bash", raw, cwd=f"{HOME}/project-memory/src", dev_dirs=dev), "allow")
         self.assertEqual(self._decision("Bash", raw, cwd=f"{HOME}/other", dev_dirs=dev), "allow")
@@ -70,7 +69,7 @@ class RouteSessionReadTests(unittest.TestCase):
         self.assertEqual(self._decision("Bash", raw, cwd=f"{HOME}/project-memory", dev_dirs=""), "deny")
 
     def test_malformed_input_fails_open(self) -> None:
-        result = subprocess.run(["/bin/bash", HOOK], input="not json", capture_output=True, text=True)
+        result = subprocess.run([sys.executable, HOOK], input="not json", capture_output=True, text=True)
         self.assertEqual((result.returncode, result.stdout), (0, ""))
 
 

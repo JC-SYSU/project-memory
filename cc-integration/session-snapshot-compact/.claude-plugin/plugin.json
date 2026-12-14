@@ -1,0 +1,8 @@
+{
+  "name": "session-snapshot-compact",
+  "version": "0.2.0",
+  "description": "Replaces Claude Code's compaction summary with a snapshot of the current session",
+  "author": {
+    "name": "cx"
+  }
+}

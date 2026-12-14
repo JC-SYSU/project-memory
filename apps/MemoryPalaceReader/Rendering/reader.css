@@ -1,0 +1,34 @@
+:root{color-scheme:light dark;--paper:light-dark(#fffefa,#22231f);--side:light-dark(#efefe9,#292b26);--ink:light-dark(#292f2c,#e7ebe4);--faint:light-dark(#666f66,#b1b9ad);--rule:light-dark(#d9ddd4,#40473e);--sel:light-dark(#dce7dc,#344a3c);--green:light-dark(#305a46,#a9d5b8)}
+*{box-sizing:border-box}html{background:var(--paper);overflow-anchor:none}body{margin:0;color:var(--ink);font:14px/1.65 var(--reader-font,-apple-system),"PingFang SC",sans-serif;overflow-wrap:anywhere}main{display:flex;flex-direction:column;gap:16px;padding:3px 4px 4px}.chat main{min-height:100vh}.chat main>:first-child{margin-top:auto}.entry{max-width:86%;align-self:flex-start;min-width:0}.mine{align-self:flex-end}.entry small{display:block;font:12px/1.5 var(--reader-font,-apple-system),sans-serif;color:var(--faint);padding:0 5px;margin-bottom:4px}.mine small{text-align:right}.md{padding:10px 15px;background:var(--side);border-radius:19px 19px 19px 6px;corner-shape:squircle}.mine .md{background:var(--sel);border-radius:19px 19px 6px 19px}.source .md{background:var(--sel);box-shadow:inset 3px 0 var(--accent)}.source small{color:var(--accent)}.note .entry{max-width:100%;width:100%}.note .md{background:none;padding:0}.md>:first-child{margin-top:0}.md>:last-child{margin-bottom:0}
+p,ol,ul,blockquote,pre,table{margin:.6em 0}ol,ul{padding-left:1.65em}li>p{margin:.3em 0}blockquote{border-left:3px solid var(--accent);padding-left:12px;color:var(--faint)}h1,h2,h3,h4,h5,h6{margin:.8em 0 .35em;line-height:1.35}h1{font-size:1.55em}h2{font-size:1.36em}h3{font-size:1.16em}a,.box{color:var(--accent)}code{font: .91em/1.6 ui-monospace,monospace;background:color-mix(in srgb,var(--ink) 7%,transparent);padding:1px 4px;border-radius:4px}pre{max-width:100%;overflow:auto;background:var(--paper);border:1px solid var(--rule);border-radius:10px;padding:10px;tab-size:4}pre code{background:none;padding:0}table{display:block;overflow:auto;max-width:100%;border-collapse:collapse}th,td{border:1px solid var(--rule);padding:5px 9px}th{background:var(--paper)}hr{border:0;border-top:1px solid var(--rule)}.image{font-style:italic;color:var(--faint)}:is(#earlier,#later){font-family:inherit;margin:2px auto 12px;color:var(--accent);background:var(--sel);border:0;border-radius:10px;padding:7px 12px;cursor:pointer}:is(#earlier,#later):not([hidden]){display:block}
+
+@keyframes transcript-in{from{opacity:.45}to{opacity:1}}
+.bubble{position:relative}
+/* Reserve room even when hidden so revealing the control never shifts or covers text. */
+.bubble .md{padding-right:38px}
+.bubble-copy{
+  position:absolute;top:6px;right:6px;width:26px;height:26px;
+  display:grid;place-items:center;padding:0;border:1px solid transparent;
+  border-radius:9px;corner-shape:squircle;background:transparent;color:var(--faint);
+  opacity:0;pointer-events:none;cursor:pointer
+}
+.bubble-copy svg{width:15px;height:15px}
+.entry:hover .bubble-copy,.bubble-copy:focus-visible{opacity:1;pointer-events:auto}
+.bubble-copy:is(:hover,:focus-visible){background:var(--paper);border-color:var(--rule);color:var(--accent)}
+.bubble-copy:active{background:var(--accent);color:var(--paper)}
+@media (prefers-reduced-motion:no-preference){
+  /* Start when the first batch is present, not when the empty document opens. */
+  .chat main:has(>.entry){animation:transcript-in .22s ease-out}
+  html,body,.md,.entry small,blockquote,code,pre,th,td,a,.box,:is(#earlier,#later){transition:color .36s ease-in-out,background-color .36s ease-in-out,border-color .36s ease-in-out}
+}
+
+/* Reserve the padding before hover, including on each wrapped link fragment. */
+.md :is(a[href^="https:" i],a[href^="http:" i],a[href^="mailto:" i]){
+  padding:3px; -webkit-box-decoration-break:clone; box-decoration-break:clone
+}
+:is(#earlier,a[href^="https:" i],a[href^="http:" i],a[href^="mailto:" i]):hover{
+  background-color:var(--sel);outline:1px solid var(--accent);outline-offset:1px
+}
+:is(#earlier,a[href^="https:" i],a[href^="http:" i],a[href^="mailto:" i]):active{
+  background-color:var(--accent);color:var(--paper)
+}

@@ -6,8 +6,11 @@ hook directory.  Keep both copies identical below this header.
 
 Compile one Claude Code session JSONL into the frozen Codex-shaped Capture contract.
 
-纯逐行函数：每条 CC 源行至多产出一条 Capture 消息行，历史行永不改写，
-因此输出对 append-only 增长的输入保持前缀稳定，兼容宫殿 §3.3 游标契约。
+逐行函数：每条 CC 源行至多产出一条 Capture 消息行，历史行的行位不变。
+/rewind 或编辑重发产生的废弃分支仍保留原行位，以 ``"active": false``
+标记；normalizer 跳过这些行。活动链由最新 ``last-prompt.leafUuid`` 沿
+``parentUuid`` 回溯确定。输出对 append-only 增长的输入保持行号稳定，
+兼容宫殿 §3.3 游标契约。
 
 白名单（全部由 2026-09-06 对 ~/.claude/projects 全量真实样本的普查背书）：
 - type=="user"  ∧ origin.kind=="human" ∧ 非 isMeta/isSidechain
@@ -154,12 +157,8 @@ def _assistant_payloads(record: dict[str, Any]) -> list[str]:
     ]
 
 
-def compile_visible_messages(transcript_path: str | PathLike[str]) -> list[tuple[str, str, str]]:
-    """Read a live Claude Code transcript and return (timestamp, role, text) tuples.
-
-    Malformed non-final JSON raises CompileError; a malformed final line is
-    treated as an unwritten tail, dropped, and parsing stops there.
-    """
+def _parse_records(transcript_path: str | PathLike[str]) -> list[tuple[int, dict[str, Any]]]:
+    """Parse the transcript once, keeping the existing tail/error contract."""
     with open(transcript_path, "r", encoding="utf-8", errors="replace") as handle:
         text = handle.read()
     lines = text.split("\n")
@@ -169,10 +168,7 @@ def compile_visible_messages(transcript_path: str | PathLike[str]) -> list[tuple
         (n for n in range(len(lines), 0, -1) if lines[n - 1].strip()), 0
     )
 
-    messages: list[tuple[str, str, str]] = []
-    # Queued prompts not yet matched by a later human user record carrying the
-    # same text (Claude Code occasionally writes both; 2 of 53 on 2026-11-05).
-    pending_queued: list[str] = []
+    parsed: list[tuple[int, dict[str, Any]]] = []
     for source_line, raw in enumerate(lines, start=1):
         if not raw.strip():
             continue
@@ -182,67 +178,227 @@ def compile_visible_messages(transcript_path: str | PathLike[str]) -> list[tuple
             if source_line == last_nonempty:
                 break  # unwritten tail: drop, remain prefix-stable
             raise CompileError("malformed_line", source_line) from exc
-        if not isinstance(record, dict):
+        if isinstance(record, dict):
+            parsed.append((source_line, record))
+    return parsed
+
+
+def _active_record_ids(records: list[dict[str, Any]]) -> set[str] | None:
+    """Return the uuid chain of the current conversation leaf, if determinable.
+
+    /rewind and edited resends append a new branch while the old branch stays
+    in the JSONL.  The latest ``last-prompt.leafUuid`` points at the current
+    leaf (often a ``turn_duration`` system record); following ``parentUuid``
+    from there reaches the visible conversation.  Messages off that chain are
+    superseded branches.
+
+    ``None`` means the transcript carries no usable leaf/chain; callers keep
+    the legacy behavior (all messages active) instead of guessing.
+    """
+    by_uuid: dict[str, dict[str, Any]] = {}
+    for record in records:
+        uuid = record.get("uuid")
+        if isinstance(uuid, str) and uuid:
+            by_uuid[uuid] = record
+    if not by_uuid:
+        return None
+
+    leaf: str | None = None
+    for record in records:
+        if record.get("type") != "last-prompt":
             continue
+        candidate = record.get("leafUuid")
+        if isinstance(candidate, str) and candidate in by_uuid:
+            leaf = candidate
+    if leaf is None:
+        for record in reversed(records):
+            uuid = record.get("uuid")
+            if (
+                isinstance(uuid, str)
+                and uuid
+                and record.get("type") in ("user", "assistant", "system")
+            ):
+                leaf = uuid
+                break
+    if leaf is None:
+        return None
+
+    # A last-prompt may be written before the turn's later records.  Walk the
+    # descendants of that leaf and keep the last appended one, so the active
+    # chain covers the newest turn instead of stopping at a stale leaf.
+    children: dict[str | None, list[str]] = {}
+    order: dict[str, int] = {}
+    for index, record in enumerate(records):
+        uuid = record.get("uuid")
+        if not isinstance(uuid, str) or not uuid:
+            continue
+        parent = record.get("parentUuid")
+        children.setdefault(parent if isinstance(parent, str) else None, []).append(uuid)
+        order[uuid] = index
+    best = leaf
+    stack = [leaf]
+    seen = {leaf}
+    while stack:
+        current = stack.pop()
+        for child in children.get(current, []):
+            if child in seen:
+                continue
+            seen.add(child)
+            stack.append(child)
+            if order.get(child, -1) > order.get(best, -1):
+                best = child
+    leaf = best
+
+    active: set[str] = set()
+    missing_parent = False
+    current: str | None = leaf
+    while current and current in by_uuid and current not in active:
+        active.add(current)
+        parent = by_uuid[current].get("parentUuid")
+        if isinstance(parent, str) and parent and parent not in by_uuid:
+            missing_parent = True
+        current = parent if isinstance(parent, str) else None
+    # A broken ancestry means we cannot tell which old messages are real;
+    # keeping everything is safer than dropping a legitimate branch.
+    if missing_parent or not active:
+        return None
+
+    # Parallel tool calls form sibling branches off the single leaf chain.
+    # Keep every visible message whose nearest human/queued turn is on the
+    # active chain; only subtrees rooted in an abandoned human turn drop.
+    root_cache: dict[str, str | None] = {}
+
+    def human_root(start: str) -> str | None:
+        path: list[str] = []
+        current: str | None = start
+        root: str | None = None
+        while current and current in by_uuid:
+            if current in root_cache:
+                root = root_cache[current]
+                break
+            path.append(current)
+            record = by_uuid[current]
+            if (
+                _user_payload(record) is not None
+                or _queued_prompt_payload(record) is not None
+            ):
+                root = current
+                break
+            parent = record.get("parentUuid")
+            current = parent if isinstance(parent, str) else None
+        for item in path:
+            root_cache[item] = root
+        return root
+
+    for uuid in list(by_uuid):
+        if uuid not in active and human_root(uuid) in active:
+            active.add(uuid)
+    return active
+
+
+def compile_capture_messages(
+    transcript_path: str | PathLike[str],
+) -> list[tuple[str, str, str, bool]]:
+    """Return every visible message with its branch status.
+
+    The fourth element is ``False`` for a message on a superseded rewind
+    branch.  Every message keeps its file-order position, so the capture's
+    line numbers stay stable across append-only growth and the palace cursor
+    remains valid; the normalizer drops the inactive lines.
+    """
+    parsed = _parse_records(transcript_path)
+    active_ids = _active_record_ids([record for _, record in parsed])
+    messages: list[list[Any]] = []
+    # Queued prompts not yet matched by a later human user record carrying the
+    # same text (Claude Code occasionally writes both; 2 of 53 on 2026-11-05).
+    pending_queued: dict[str, int] = {}
+    for _, record in parsed:
         timestamp = record.get("timestamp")
         if not isinstance(timestamp, str) or not timestamp:
             continue
+        uuid = record.get("uuid")
+        active = True if active_ids is None else uuid in active_ids
         record_type = record.get("type")
         if record_type == "user":
             visible = _user_payload(record)
             if visible is not None:
-                if visible.strip() in pending_queued:
-                    # Already emitted at queue time; keep that position only.
-                    pending_queued.remove(visible.strip())
+                key = visible.strip()
+                if key in pending_queued:
+                    # Keep the queue-time position; the human copy may be on
+                    # the active branch even when the queued record is not.
+                    index = pending_queued.pop(key)
+                    messages[index][3] = messages[index][3] or active
                     continue
-                messages.append((timestamp, "user", visible))
+                messages.append([timestamp, "user", visible, active])
         elif record_type == "attachment":
             visible = _queued_prompt_payload(record)
             if visible is not None:
-                messages.append((timestamp, "user", visible))
-                pending_queued.append(visible.strip())
+                messages.append([timestamp, "user", visible, active])
+                pending_queued[visible.strip()] = len(messages) - 1
         elif record_type == "assistant":
             for block_text in _assistant_payloads(record):
-                messages.append((timestamp, "assistant", block_text))
-    return messages
+                messages.append([timestamp, "assistant", block_text, active])
+    return [(m[0], m[1], m[2], m[3]) for m in messages]
+
+
+def compile_visible_messages(
+    transcript_path: str | PathLike[str],
+) -> list[tuple[str, str, str]]:
+    """Read a live Claude Code transcript and return active visible messages.
+
+    Malformed non-final JSON raises CompileError; a malformed final line is
+    treated as an unwritten tail, dropped, and parsing stops there.  Messages
+    on a superseded rewind branch are omitted here; the capture compiler keeps
+    them as inactive placeholders so line numbers do not shift.
+    """
+    return [
+        (timestamp, role, text)
+        for timestamp, role, text, active in compile_capture_messages(transcript_path)
+        if active
+    ]
 
 
 def build_capture_lines(
-    messages: list[tuple[str, str, str]],
+    messages: list[tuple[str, str, str]] | list[tuple[str, str, str, bool]],
     *,
     source_session_id: str,
     cwd: str,
     meta_timestamp: str,
 ) -> list[str]:
-    """Assemble the full Codex-shaped Capture JSONL body (header first)."""
+    """Assemble the full Codex-shaped Capture JSONL body (header first).
+
+    Four-element messages carry an explicit active flag; inactive entries keep
+    their line position and are marked ``"active": false`` so the normalizer
+    can skip them without shifting the cursor's line axis.
+    """
     capture = [
         session_meta_line(
             source_session_id=source_session_id, cwd=cwd, timestamp=meta_timestamp
         )
     ]
-    for timestamp, role, body in messages:
-        if role == "user":
-            capture.append(
-                dumps(
-                    {
-                        "timestamp": timestamp,
-                        "type": "event_msg",
-                        "payload": {"type": "user_message", "message": body},
-                    }
-                )
-            )
+    for item in messages:
+        if len(item) == 4:
+            timestamp, role, body, active = item
         else:
-            capture.append(
-                dumps(
-                    {
-                        "timestamp": timestamp,
-                        "type": "response_item",
-                        "payload": {
-                            "type": "message",
-                            "role": "assistant",
-                            "content": [{"type": "output_text", "text": body}],
-                        },
-                    }
-                )
-            )
+            timestamp, role, body = item
+            active = True
+        if role == "user":
+            record = {
+                "timestamp": timestamp,
+                "type": "event_msg",
+                "payload": {"type": "user_message", "message": body},
+            }
+        else:
+            record = {
+                "timestamp": timestamp,
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": body}],
+                },
+            }
+        if not active:
+            record["active"] = False
+        capture.append(dumps(record))
     return capture
