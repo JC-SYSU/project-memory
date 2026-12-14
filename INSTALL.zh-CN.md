@@ -11,19 +11,19 @@
 
 ### 获取源码
 
-本次发布为 [v2026.12.14.2](https://github.com/JC-SYSU/project-memory/releases/tag/v2026.12.14.2)。已有用户先阅读下方「旧版升级」。从独立空目录开始，不在旧安装里执行 `git pull`。
+本次发布为 [v2026.12.14.3](https://github.com/JC-SYSU/project-memory/releases/tag/v2026.12.14.3)。已有用户先阅读下方「旧版升级」。从独立空目录开始，不在旧安装里执行 `git pull`。
 
-- Windows 和 Linux 可以直接下载 [无 GUI 核心源码包](https://github.com/JC-SYSU/project-memory/releases/download/v2026.12.14.2/project-memory-core-v2026.12.14.2.zip)，解压后进入含 `scripts/install.py` 的目录。确认保留了 `cc-integration/session-snapshot-compact/.claude-plugin/plugin.json`。不要选 GitHub 自动生成的完整 Source code 包。
-- macOS 完整版执行 `git clone --depth 1 --branch v2026.12.14.2 https://github.com/JC-SYSU/project-memory.git`，进入新目录。如只取核心包，预览和应用时都加 `--no-app`。
+- Windows 和 Linux 可以直接下载 [无 GUI 核心源码包](https://github.com/JC-SYSU/project-memory/releases/download/v2026.12.14.3/project-memory-core-v2026.12.14.3.zip)，解压后进入含 `scripts/install.py` 的目录。确认保留了 `cc-integration/session-snapshot-compact/.claude-plugin/plugin.json`。不要选 GitHub 自动生成的完整 Source code 包。
+- macOS 完整版执行 `git clone --depth 1 --branch v2026.12.14.3 https://github.com/JC-SYSU/project-memory.git`，进入新目录。如只取核心包，预览和应用时都加 `--no-app`。
 
 也可以用以下 Git 命令仅获取核心源码。Windows 使用 PowerShell。如果服务端不支持文件过滤，改用上面的核心包。
 
 ```sh
-git clone --depth 1 --branch v2026.12.14.2 --filter=blob:none --no-checkout https://github.com/JC-SYSU/project-memory.git
+git clone --depth 1 --branch v2026.12.14.3 --filter=blob:none --no-checkout https://github.com/JC-SYSU/project-memory.git
 cd project-memory
 git sparse-checkout init --cone
 git sparse-checkout set src scripts native cc-integration skills prompts templates tests tools docs
-git checkout --detach v2026.12.14.2
+git checkout --detach v2026.12.14.3
 git describe --tags --exact-match
 ```
 
@@ -51,6 +51,32 @@ python3 scripts/install.py --check
 
 ### 旧版升级
 
+#### Windows 从 v2026.12.14.2 继续
+
+在日常账户的普通 PowerShell 中进入新核心包目录。保留原运行目录、旧快照、导出、备份和客户端权限。已安装双客户端时先运行下面两条命令。若此前只装了一个客户端或使用其他选项，沿用原选项。
+
+```powershell
+py -3 scripts/install.py --check-access
+py -3 scripts/install.py --client both --no-app
+```
+
+预检和预览通过后，向用户说明切换与回退范围，保存现有配置。等正在写入的任务结束，获准后应用。原有四条命令已受信且压缩已激活时无需再次激活。
+
+```powershell
+py -3 scripts/install.py --client both --no-app --apply
+py -3 scripts/install.py --check
+```
+
+如用户选择暂缓 Claude 实际压缩，用 `--check --defer-claude-receipt`。保留外部抽取暂停设置。完全退出并重启客户端，确认可用工具包含 `memory_read_session_page`，接续技能已指向新版本。若只看到七项旧工具，请重连 MCP 并检查客户端的工具启用设置。若回退到上一版本，接续将再次依赖文件读取。
+
+**真实接续验收**。安装器在临时环境验证了文件读回和 MCP 分页，两项都不能证明当前客户端能直接打开导出文件。经用户同意使用模型额度后，分开记录以下结果。
+
+1. 在无敏感数据的测试项目开会话 A，写下新随机标记、已做的决定和一项带随机页码的待办。只让助手回复 OK，记下会话 ID。
+2. 在同项目新会话 B 只给出 A 的 ID，调用 `$continue-session`，要求按 MCP 分页读完并复述标记、决定、待办和首条消息 UTC 时间。检查调用记录中确有 `memory_read_session` 和 `memory_read_session_page`，同一导出从偏移 0 连续读到 `complete=true`，末页 `next_offset=null` 且 `end_offset` 等于全文的 `total_chars`。仅有导出路径、召回命中或答对标记都不足以确认读完。
+3. 客户端直读文件是独立可选项。若验证，仅对无敏感测试文件比较同一路径在普通进程和会话内的读取结果，记下客户端版本、实际沙箱模式、退出码和脱敏错误类型。不要将正文复制进工作区、提权或修改 ACL。区分技能加载、导出、分页与文件直读失败。
+
+超过 100,000 估算 tokens 时先询问用户是否完整读入或按块精炼。导出编号仅在签发它的 MCP 进程内有效。过期或重连后需重新导出并从头读取，不能混用新旧页。详见[项目地图](docs/PROJECT_MAP.md)。
+
 #### Windows 从 v2026.12.14.1 继续
 
 在日常使用客户端的同一账户下打开普通 PowerShell。将新核心包解压到独立目录，进入含 `scripts/install.py` 的文件夹。已启用的四条 `&` 命令、钩子信任和压缩开关保持原状。使用原有安装选项。双客户端用户先运行两条只读命令。
@@ -69,7 +95,7 @@ py -3 scripts/install.py --client both --no-app --apply
 py -3 scripts/install.py --check
 ```
 
-完整退出、重启客户端，再用本地测试项目的新非敏感标记验收。让助手调用 `memory_list_sessions` 找到会话，调用 `memory_read_session`，确认 `status=exported` 且返回的 Markdown 文件能读到标记。用 `continue-session` 接续，再按第 5 节复验召回和压缩。若要使用模型额度，先确认用户同意。保留已有外部抽取暂停设置。
+完整退出、重启客户端，按上方「真实接续验收」测试分页，再按第 5 节复验召回和压缩。若要使用模型额度，先确认用户同意。保留已有外部抽取暂停设置。
 
 用户明确选择暂缓 Claude 真实压缩时，可以运行 `py -3 scripts/install.py --check --defer-claude-receipt`。本次仅将缺失的 Claude 回执列为「暂缓，未实测」，不改配置。其余故障、缺失的 Codex 回执、未受信命令、Claude 本地检查等仍照常报告。默认 `--check` 保留完整验收要求。
 
@@ -146,7 +172,7 @@ Windows 自测会在临时用户目录通过 PowerShell 执行四条宫殿命令
 
 - 在正常的本地测试项目（不要用系统临时目录）发一条独特的无敏感标记。让助手执行 `memory_health`，再执行 `memory_list_sessions`。在同一项目新会话用 `memory_recall` 搜索该标记，传四组同义关键词。检查返回正文和会话地址。
 - 另建会话发新标记，执行 `/compact`，再问标记是什么。检查同会话的新回执。出现“正在压缩”也可能正常。自动压缩需在长任务中另验。详见[压缩指南](docs/COMPACTION.md)。
-- 使用 `memory_read_session` 验证干净导出，用 `continue-session` 接续。原始记录已丢失时，导出可能不可用。项目中 `.memory-palace/` 请加入本地忽略规则。
+- 用 `continue-session` 按上方「真实接续验收」核对干净导出和完整分页。原始记录已丢失时，导出可能不可用。项目中 `.memory-palace/` 请加入本地忽略规则。
 - 重新运行 `python3 scripts/install.py --check`。逐项说明用户已完成、尚需处理和未实际测试的部分。若需历史抽取，先用安装目录 venv 的 Python 运行 `scripts/backfill_codex.py` 或 `cc-integration/cc_backfill_driver.py --dry-run`。报告规模及费用风险，经确认才加 `--apply`，Claude 侧去掉 `--dry-run`。
 
 ## 6. 回退和排障

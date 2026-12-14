@@ -4,18 +4,18 @@
 
 ## Agent workflow
 
-Detect the OS, clients and any previous installation. Keep existing checkouts intact. Use a new directory for [v2026.12.14.2](https://github.com/JC-SYSU/project-memory/releases/tag/v2026.12.14.2). On Windows or Linux extract the [headless source package](https://github.com/JC-SYSU/project-memory/releases/download/v2026.12.14.2/project-memory-core-v2026.12.14.2.zip) and check that the hidden Claude plugin manifest is present. GitHub's automatic source archives include the macOS reader. Another way to fetch only the core files is a filtered Git checkout.
+Detect the OS, clients and any previous installation. Keep existing checkouts intact. Use a new directory for [v2026.12.14.3](https://github.com/JC-SYSU/project-memory/releases/tag/v2026.12.14.3). On Windows or Linux extract the [headless source package](https://github.com/JC-SYSU/project-memory/releases/download/v2026.12.14.3/project-memory-core-v2026.12.14.3.zip) and check that the hidden Claude plugin manifest is present. GitHub's automatic source archives include the macOS reader. Another way to fetch only the core files is a filtered Git checkout.
 
 ```sh
-git clone --depth 1 --branch v2026.12.14.2 --filter=blob:none --no-checkout https://github.com/JC-SYSU/project-memory.git
+git clone --depth 1 --branch v2026.12.14.3 --filter=blob:none --no-checkout https://github.com/JC-SYSU/project-memory.git
 cd project-memory
 git sparse-checkout init --cone
 git sparse-checkout set src scripts native cc-integration skills prompts templates tests tools docs
-git checkout --detach v2026.12.14.2
+git checkout --detach v2026.12.14.3
 git describe --tags --exact-match
 ```
 
-For the complete macOS version use `git clone --depth 1 --branch v2026.12.14.2 https://github.com/JC-SYSU/project-memory.git` and enter the checkout. Run the preview, explain the affected paths, the change to compaction and possible provider charges. Apply with the user's authorization. Walk the user through each pending action one at a time. Before asking them to restart, give them the checkout path and the next check command. Resume with checks after restart. Report automatic checks, manual outcomes and outstanding work separately.
+For the complete macOS version use `git clone --depth 1 --branch v2026.12.14.3 https://github.com/JC-SYSU/project-memory.git` and enter the checkout. Run the preview, explain the affected paths, the change to compaction and possible provider charges. Apply with the user's authorization. Walk the user through each pending action one at a time. Before asking them to restart, give them the checkout path and the next check command. Resume with checks after restart. Report automatic checks, manual outcomes and outstanding work separately.
 
 ## Requirements
 
@@ -36,6 +36,12 @@ python3 scripts/install.py --check
 Clients are detected via PATH and known macOS desktop bundles. Specify `--client codex`, `--client claude` or `--client both` when needed. `--no-skill` skips continue-session and `--no-route-hook` skips the Claude session reading router. Keep the same options on subsequent installs. The installer copies selected sources to `~/.memory-palace-runtime/releases/<id>`, creates a private venv, builds the native components, and runs an isolated smoke test before registering links, hooks and MCP. The source checkout is retained.
 
 Exit 0 from apply means installation completed. A check returns 0 when its automated gates pass, 2 for pending steps and 1 for errors. Check with the user before running paid probes or processing historical sessions.
+
+## Windows upgrade from v2026.12.14.2
+
+Use an ordinary PowerShell window under the account running the clients. In the new package run `py -3 scripts/install.py --check-access`, then preview with `py -3 scripts/install.py --client both --no-app` or your original options. After approval, back up your settings, stop active writers and apply with the same options and `--apply`. Retain your current extraction and activation choices. Run `--check` or, if explicitly deferring the live Claude receipt, `--check --defer-claude-receipt`.
+
+Restart the clients and confirm that the MCP tool list includes `memory_read_session_page` and the linked skill has been updated. Use an innocuous test session with a random marker, a decision and a numbered task. In a fresh session in that project give only the original ID. Verify the skill obtains an export ID and reads consecutive pages from offset zero through the final page. Require `complete=true`, `next_offset=null` and a final offset equal to the document length. Verify the first timestamp and the details against the original. Record file access separately. A successful installer read does not establish the client's filesystem access. No workspace copy or ACL change is needed.
 
 ## Windows upgrade from v2026.12.14.1
 

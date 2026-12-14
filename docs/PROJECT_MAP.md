@@ -11,11 +11,11 @@
 | Windows 权限 | scripts/palace_access.py、src/memory_palace/windows_access.py | 实际运行目录只读预检、临时读写探针、导出位置选择 |
 | 原文 | native/transcript | 发现两端源，处理 Codex 分段、归档、分支和 Claude 会话，发布共享快照 |
 | 召回 | src/memory_palace/session_snapshot_recall.py | SQLite FTS5、中文分词、消息地址、相关上下文读取 |
-| MCP | src/memory_palace_recall_mcp_server.py | 按启动工作目录绑定项目。两客户端共用七项工具 |
+| MCP | src/memory_palace_recall_mcp_server.py | 按启动工作目录绑定项目。两客户端共用八项工具 |
 | Codex 写入 | src/codex_precompact_hook_runner.py、codex_sessionend_hook_runner.py | 过滤明确的 exec 和子代理，冻结会话并登记任务，维护 fork 记录 |
 | Claude 写入 | cc-integration/cc_capture_hook_runner.py、cc_transcript_compiler.py | 会话转写、任务去重、项目指针、唤醒 worker |
 | 抽取 | src/memory_palace_worker_runner.py、memory_palace/worker_orchestrator.py、extraction_core.py、window_commit.py | 跨项目串行消费、按窗口提炼、证据与游标提交、失败重试 |
-| 接续 | session_browser.py、session_export.py、skills/continue-session | 查询客户端原始会话，导出干净文本，长会话提供分块建议 |
+| 接续 | session_browser.py、session_export.py、session_pages.py、skills/continue-session | 按项目查找会话，导出干净文本，按同一份正文分页 |
 | 压缩 | native/transcript/src/bin/codex-session-snapshot-compact-hook.rs、cc-integration/session-snapshot-compact | 两端采取各自事件接口，保存完整文件，按预算回填 |
 | GUI | apps/MemoryPalaceReader | macOS Swift 界面经 Rust FFI 读写共享快照，支持检索、标题生成和客户端接续 |
 | 上游 | scripts/setup_env.py、src/memory_palace/provider.py、upstream_probe.py | 系统凭据库或完整环境变量，预览、按需探测 |
@@ -46,6 +46,17 @@
 每个项目继续持有 `.memory-palace/`。其中有 memory-palace.sqlite3、captures、forks、召回索引及按需生成的切片索引。把它加入项目忽略规则。共享快照按项目绝对路径、客户端、会话 ID 区分，只保留最近成功版本。源消失时可保留快照，整会话导出仍要求原始记录可用。
 
 ## 接口与边界
+
+### 会话接续
+
+`memory_read_session(session_id, project?)` 保留文件导出和原有的跨项目确认流程。导出成功后额外返回 `export_id`、`total_chars`。同一 MCP 进程的 `memory_read_session_page` 用完整会话 ID 和该编号取得已脱壳的 Markdown。分页接口不接收文件路径，不重读原始会话。源在翻页期间被追加或导出文件已无法读取，本次分页仍使用导出时的文本。
+
+- 全文从 `offset=0` 开始，下一页使用 `next_offset`。偏移单位为 Unicode 码点。单页上限 4096 字符，正文 JSON 编码超过 6144 字节时再缩短。可以重读已送达的区间。跳页会报 `session_page_gap`。
+- 超过原有大小门时，需要用户确认后传 `confirm_large=true`。分块时传 `chunk_index`，各块从 0 开始，长度和完成标志只针对该块。主会话选择精炼时，子代理须能访问签发编号的同一服务进程。
+- 每个服务进程最多保存 8 份近期正文，合计按 800 万字符淘汰旧导出。单份超过此值时只保留这份。空闲 30 分钟后编号失效，下次登记或读取时清理缓存。服务重启、进程不一致、编号被淘汰或会话 ID 不匹配会返回 `session_export_expired_or_mismatched`。重新导出后不得继续拼接旧页。文件留存策略与内存编号分开。
+- `complete=true` 表示已向调用者送到对应范围末尾。客户端还应检查页序、截断和实际读取结果。召回片段不作为接续成功的依据。
+
+### 其他检查与工具
 
 - Windows 的 `--check-access` 预检实际数据目录。自测另用隔离目录验证两端的会话列表、召回、导出和文件读回。受限的原导出目录保持原样，后续只在实际选用的目录清理过期导出。共享库始终使用原路径。
 

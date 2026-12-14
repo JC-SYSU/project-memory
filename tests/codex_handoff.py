@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -63,9 +64,26 @@ def rpc(process, method, params, number):
     raise RuntimeError(f"Unexpected EOF during {method}")
 
 
+@contextmanager
+def temporary_profile():
+    temp = tempfile.TemporaryDirectory(prefix="palace-client-")
+    try:
+        yield temp.name
+    finally:
+        # App Server helpers can briefly retain handles after the parent exits.
+        for attempt in range(21):
+            try:
+                temp.cleanup()
+                break
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) != 32 or attempt == 20:
+                    raise
+                time.sleep(0.25)
+
+
 def verify(binary, sandbox, *, restricted=False):
     with (
-        tempfile.TemporaryDirectory(prefix="palace-client-") as temp,
+        temporary_profile() as temp,
         ExitStack() as cleanup,
     ):
         home = Path(temp).resolve()
@@ -78,6 +96,9 @@ def verify(binary, sandbox, *, restricted=False):
         project.mkdir()
         cx = home / ".codex"
         (cx / "sessions").mkdir(parents=True)
+        (cx / "skills").mkdir()
+        skill = ROOT / "skills/continue-session"
+        (cx / "skills/continue-session").symlink_to(skill, target_is_directory=True)
         session_id = str(uuid.uuid4())
         marker = "handoff-" + uuid.uuid4().hex
         timestamp = "2026-01-02T03:04:05Z"
@@ -106,6 +127,7 @@ def verify(binary, sandbox, *, restricted=False):
 
         script = ROOT / "src/memory_palace_recall_mcp_server.py"
         (cx / "config.toml").write_text(
+            "[features]\nplugins = false\nremote_plugin = false\n"
             f'[projects.{literal(project)}]\ntrust_level = "trusted"\n'
             f"[mcp_servers.{NAME}]\ncommand = {literal(sys.executable)}\n"
             f'args = ["-X","utf8","-B",{literal(script)}]\ncwd = {literal(project)}\n'
@@ -131,6 +153,7 @@ def verify(binary, sandbox, *, restricted=False):
             HOME=str(home),
             USERPROFILE=str(home),
             CODEX_HOME=str(cx),
+            GIT_ALLOW_PROTOCOL="file",
             LOCALAPPDATA=str(home / "local"),
             APPDATA=str(home / "roaming"),
         )
@@ -155,6 +178,20 @@ def verify(binary, sandbox, *, restricted=False):
                     1,
                 )
                 rpc(process, "initialized", {}, None)
+                skills = rpc(
+                    process,
+                    "skills/list",
+                    {"cwds": [str(project)], "forceReload": True},
+                    100,
+                )
+                assert any(
+                    item["name"] == "continue-session"
+                    and item["enabled"]
+                    and Path(item["path"]).samefile(skill / "SKILL.md")
+                    for entry in skills["data"]
+                    for item in entry["skills"]
+                ), "App Server did not discover the linked continuation skill"
+                print("App Server discovered the linked continue-session skill.")
                 params = {
                     "cwd": str(project),
                     "approvalPolicy": "never",
