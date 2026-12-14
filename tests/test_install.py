@@ -232,10 +232,26 @@ class CodexTemplateTests(unittest.TestCase):
     def test_claude_json_preserves_windows_paths(self) -> None:
         repo = PureWindowsPath("D:/Projects with spaces/记忆宫殿")
         python = r"C:\Program Files\Python\python.exe"
-        data = install_claude.render(ROOT / "templates" / "claude.example.json", repo, python)
-        self.assertEqual(
-            data["mcpServers"][install_claude.MCP_NAME]["env"]["PROJECT_MEMORY_PYTHON"], python
+        data = install_claude.render(
+            ROOT / "templates" / "claude.example.json", repo, python
         )
+        import shlex
+
+        server = data["mcpServers"][install_claude.MCP_NAME]
+        self.assertEqual(server["command"], python)
+        self.assertEqual(
+            server["args"][-2:],
+            [str(repo / "cc-integration/cc_windows_entry.py"), "mcp"],
+        )
+        for event, groups in data["hooks"].items():
+            argv = shlex.split(groups[0]["hooks"][0]["command"])
+            self.assertEqual(argv[0], PureWindowsPath(python).as_posix())
+            script = (
+                "cc_windows_entry.py"
+                if event == "SessionStart"
+                else "cc_capture_hook_runner.py"
+            )
+            self.assertIn((repo / "cc-integration" / script).as_posix(), argv)
 
 
 class SkillTests(_TempHome):

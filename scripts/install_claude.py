@@ -27,9 +27,10 @@ import json
 import os
 import re
 import shutil
+import shlex
 import tempfile
 from datetime import datetime, timezone
-from pathlib import Path, PurePath
+from pathlib import Path, PurePath, PureWindowsPath
 
 MCP_NAME = "memory-palace-recall"
 _SCRIPT_TOKEN = re.compile(r"[^\s'\"]+\.(?:py|zsh|sh)\b")
@@ -39,7 +40,20 @@ def render(template: Path, repo: PurePath, python: str) -> dict:
     text = template.read_text(encoding="utf-8")
     text = text.replace("{{INSTALL_DIR}}", json.dumps(str(repo), ensure_ascii=False)[1:-1])
     text = text.replace("{{PYTHON}}", json.dumps(python, ensure_ascii=False)[1:-1])
-    return json.loads(text)
+    data = json.loads(text)
+    if isinstance(repo, PureWindowsPath) and template.name == "claude.example.json":
+        integration = repo / "cc-integration"
+        entry = integration / "cc_windows_entry.py"
+        data["mcpServers"][MCP_NAME] = {
+            "type": "stdio", "command": python, "args": ["-X", "utf8", "-B", str(entry), "mcp"],
+        }
+        for event, groups in data["hooks"].items():
+            script = entry if event == "SessionStart" else integration / "cc_capture_hook_runner.py"
+            args = [PureWindowsPath(python).as_posix(), "-X", "utf8", "-B", script.as_posix()]
+            if event == "SessionStart":
+                args.append("reminder")
+            groups[0]["hooks"][0]["command"] = shlex.join(args)
+    return data
 
 
 def _script_names(command: str) -> set[str]:
