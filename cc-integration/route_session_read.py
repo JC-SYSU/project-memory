@@ -40,7 +40,7 @@ def decision(event):
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
                 "permissionDecision": "deny",
-                "permissionDecisionReason": "请用 memory_read_session 按会话 ID 导出干净对话。跨项目先询问用户，接续用 continue-session。",
+                "permissionDecisionReason": "请用 memory_read_session 按会话 ID 导出干净对话，再用 memory_read_session_page 连续读完。跨项目或超长会话先询问用户，接续用 continue-session。",
             }
         }
 

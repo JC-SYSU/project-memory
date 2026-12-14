@@ -37,13 +37,14 @@ class McpToolContractTests(unittest.TestCase):
                 "memory_upstream_check",
                 "memory_list_sessions",
                 "memory_read_session",
+                "memory_read_session_page",
                 "memory_search_slices",
                 "memory_read_slice",
             },
         )
 
     def test_session_tools_are_read_only(self) -> None:
-        for name in ("memory_list_sessions", "memory_read_session"):
+        for name in ("memory_list_sessions", "memory_read_session", "memory_read_session_page"):
             tool = next(tool for tool in self._tools() if tool.name == name)
             assert tool.annotations is not None
             self.assertTrue(tool.annotations.readOnlyHint)
@@ -54,8 +55,16 @@ class McpToolContractTests(unittest.TestCase):
         self.assertEqual(set(tool.inputSchema["properties"]), {"session_id", "project"})
         self.assertEqual(tool.inputSchema.get("required"), ["session_id"])
         output = set(tool.outputSchema["properties"])
-        self.assertTrue({"path", "estimated_tokens", "exceeds_threshold", "chunks"} <= output)
+        self.assertTrue({"path", "estimated_tokens", "exceeds_threshold", "chunks", "export_id", "total_chars"} <= output)
         self.assertNotIn("messages", output)
+        self.assertNotIn("text", output)
+
+    def test_page_tool_is_bound_to_export_and_accepts_no_path(self):
+        tool = next(t for t in self._tools() if t.name == "memory_read_session_page")
+        self.assertEqual(set(tool.inputSchema["required"]), {"session_id", "export_id"})
+        self.assertEqual(set(tool.inputSchema["properties"]),
+                         {"session_id", "export_id", "offset", "limit", "confirm_large", "chunk_index"})
+        self.assertTrue({"text", "next_offset", "complete"} <= set(tool.outputSchema["properties"]))
 
     def test_health_is_read_only(self) -> None:
         tool = next(tool for tool in self._tools() if tool.name == "memory_health")

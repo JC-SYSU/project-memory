@@ -52,5 +52,16 @@ jobs:
         run: cargo test --locked --manifest-path cc-integration/session-snapshot-compact/native/Cargo.toml
       - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python -m pytest tests cc-integration/tests -q
+      - name: Check Codex App Server handoff on Windows
+        if: runner.os == 'Windows' && matrix.python == '3.14'
+        shell: pwsh
+        run: |
+          $tools = Join-Path $env:RUNNER_TEMP 'palace-codex'
+          npm install --prefix "$tools" --no-audit --no-fund --ignore-scripts "@openai/codex@0.177.4-win32-x64"
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot install test-only Codex package' }
+          $exe = @(Get-ChildItem -Path $tools -Filter codex.exe -Recurse -File)
+          if ($exe.Count -ne 1) { throw 'Expected one Codex executable' }
+          & $exe[0].FullName --version
+          python -u tests/codex_handoff.py $exe[0].FullName
       - if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: python tests/isolated_install.py

@@ -1,9 +1,7 @@
 """Export one session's clean conversation to a temp file and size it.
 
-The MCP tool returns only this module's metadata and file path; the agent
-then reads the file itself.  This keeps the tool result small enough for every
-client's output limit (Claude Code persists >25k-token results to disk, Codex
-truncates tool output to ~10k tokens), whatever the session size.
+The metadata response omits the body. The server can serve bounded pages
+from the same rendered text without granting clients access to the export path.
 
 Exports live in the per-user runtime and are swept on later exports.
 On Windows confidentiality depends on the ACL inherited from the user profile.
@@ -19,7 +17,7 @@ import os
 import re
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .session_browser import (
@@ -72,6 +70,8 @@ class SessionExport:
     estimated_tokens: int
     exceeds_threshold: bool
     chunks: list[dict]  # [{"index", "first_line", "last_line", "estimated_tokens"}], empty when small
+    markdown: str = field(repr=False)
+    chunk_ranges: tuple[tuple[int, int], ...] = field(repr=False)
 
     def as_dict(self) -> dict:
         return {
@@ -183,10 +183,23 @@ def export_session(project: str, session_id: str) -> SessionExport:
 
     tokens = estimate_tokens(text)
     exceeds = tokens > FULL_READ_TOKEN_THRESHOLD
+    chunks = _chunks(messages, starts, len(lines)) if exceeds else []
+    # Match the numbered line ranges exactly, even for very long single lines.
+    boundaries = []
+    if chunks:
+        first_lines = {chunk["first_line"] for chunk in chunks}
+        pos = 0
+        for number, line in enumerate(lines, 1):
+            if number in first_lines:
+                boundaries.append(pos)
+            pos += len(line) + 1
+        boundaries.append(pos)
     return SessionExport(
         session=info,
         path=path,
         estimated_tokens=tokens,
         exceeds_threshold=exceeds,
-        chunks=_chunks(messages, starts, len(lines)) if exceeds else [],
+        chunks=chunks,
+        markdown=text,
+        chunk_ranges=tuple(zip(boundaries, boundaries[1:])),
     )

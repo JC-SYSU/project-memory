@@ -142,6 +142,8 @@ def smoke(release, options):
                 "mcp-claude",
                 "export-codex",
                 "export-claude",
+                "page-codex",
+                "page-claude",
             )
             or s.startswith("PowerShell ")
             and s.split(" ", 1)[1]
@@ -160,7 +162,15 @@ def smoke(release, options):
         print(
             "[OK] PowerShell 已在隔离目录运行四条 Codex 命令，验证提醒、两次入队和压缩回填"
         )
-    print("[OK] 临时会话 → Rust 快照 → MCP 检索、会话列表、Markdown 导出读回和压缩组件")
+    print(
+        "[OK] 临时会话 → Rust 快照 → MCP 检索、会话列表、安装器 Markdown 导出读回和压缩组件"
+    )
+    if (release / "src/memory_palace/session_pages.py").is_file():
+        print(
+            "[OK] MCP 分页结果与合成导出全文一致。客户端文件直读和真实会话接续尚需分别验证。"
+        )
+    else:
+        print("[旧版] 当前运行版本只有文件导出，升级后再检查 MCP 分页。")
 
 
 def check_windows_hooks(release, options, home, project, env, event, marker, shell):
@@ -432,8 +442,48 @@ async def fixture(release, options, home):
                     path.resolve().parent == root(home) / "data/exports"
                     and path.suffix == ".md"
                     and marker in path.read_text(encoding="utf-8"),
-                    "read back synthetic export",
+                    "installer read back synthetic export",
                 )
+                if (release / "src/memory_palace/session_pages.py").is_file():
+                    print("page-" + client, flush=True)
+                    require("memory_read_session_page" in tools, "page tool missing")
+                    reference = path.read_text(encoding="utf-8")
+                    require(not report["exceeds_threshold"], "unexpected size")
+                    body = ""
+                    for _ in range(64):
+                        result = await session.call_tool(
+                            "memory_read_session_page",
+                            {
+                                "session_id": sid,
+                                "export_id": report["export_id"],
+                                "offset": len(body),
+                                "limit": 100,
+                            },
+                        )
+                        require(not result.isError, "page rejected")
+                        row = result.structuredContent
+                        require(
+                            row["session_id"] == sid
+                            and row["export_id"] == report["export_id"]
+                            and row["offset"] == len(body)
+                            and row["text"],
+                            "page identity or gap",
+                        )
+                        body += row["text"]
+                        require(row["end_offset"] == len(body), "short page")
+                        if row["complete"]:
+                            require(
+                                row["next_offset"] is None and row["offset"] > 0,
+                                "final page",
+                            )
+                            break
+                        require(row["next_offset"] == len(body), "cursor")
+                    else:
+                        raise ValueError("missing final page")
+                    require(
+                        body == reference and len(body) == report["total_chars"],
+                        "handoff mismatch",
+                    )
 
 
 def doctor(home, release, options, *, run_smoke=True, defer_claude_receipt=False):
