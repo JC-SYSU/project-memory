@@ -22,6 +22,7 @@ from pathlib import Path
 
 import jieba
 
+from .background import BACKGROUND_FLAGS
 from .project_paths import project_paths_for_cwd
 from .session_browser import Message
 from .session_export import estimate_tokens
@@ -155,6 +156,7 @@ def _backend_path() -> Path | None:
 
 def _read_refresh_ticket(project: str, binary: Path, timeout: float) -> dict:
     result = subprocess.run([str(binary), "refresh", str(Path.home()), project],
+                            creationflags=BACKGROUND_FLAGS,
                             capture_output=True, encoding="utf-8", timeout=timeout, check=False)
     try:
         ticket = json.loads(result.stdout) if result.returncode == 0 else None

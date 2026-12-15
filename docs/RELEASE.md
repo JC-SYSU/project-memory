@@ -23,3 +23,9 @@ claude plugin test cc-integration/session-snapshot-compact
 ```
 
 参考 [Windows 链接权限](https://docs.python.org/3/library/os.html#os.symlink)、[Claude Code hook shell](https://code.claude.com/docs/en/hooks)、[系统凭据库](https://keyring.readthedocs.io/en/latest/) 和 [Git 稀疏检出](https://git-scm.com/docs/git-sparse-checkout)。
+
+## Windows 后台进程
+
+v2026.12.14.4 对运行时的 Rust 快照刷新、三个捕获入口唤醒的 Worker 和健康检查子进程使用 CREATE_NO_WINDOW。保留 MCP 标准流、超时和退出码。客户端启动 MCP、PowerShell 或插件时的窗口由启动方控制。
+
+自动测试检查子进程控制台句柄、管道、退出码和连续 20 次刷新。另在交互桌面分别测试 Codex 与 Claude Code。记录客户端版本、操作和出现窗口的时刻。先单独提交普通消息，再分别做 20 次召回、会话读取与分页接续、手动压缩和退出。验收时确认无黑窗、前台输入焦点不变，检查回填回执。安装及手动配置终端仍应可见。

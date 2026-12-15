@@ -20,6 +20,7 @@ from memory_palace.codex_precompact_adapter import (
     validate_precompact_payload,
 )
 from memory_palace.fork_registry import record_fork_from_capture
+from memory_palace.background import BACKGROUND_FLAGS
 from memory_palace.project_paths import ensure_project_state
 
 __all__ = ["RunnerInputError", "process_payload", "run_hook", "main"]
@@ -143,6 +144,7 @@ def _wake_drainer() -> None:
         stderr=subprocess.DEVNULL,
         close_fds=True,
         start_new_session=True,
+        creationflags=BACKGROUND_FLAGS,
     )
 
 

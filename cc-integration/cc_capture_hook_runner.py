@@ -56,6 +56,7 @@ from memory_palace.capture_job_registration import (  # noqa: E402
 )
 from memory_palace.capture_store import freeze_capture  # noqa: E402
 from memory_palace.job_queue import JOB_STATES, get_job  # noqa: E402
+from memory_palace.background import BACKGROUND_FLAGS
 from memory_palace.project_paths import ensure_project_state  # noqa: E402
 
 __all__ = ["HookInputError", "process_payload", "run_hook", "main"]
@@ -231,6 +232,7 @@ def _wake_drainer(env: dict[str, str]) -> None:
         stderr=subprocess.DEVNULL,
         close_fds=True,
         start_new_session=True,
+        creationflags=BACKGROUND_FLAGS,
         env=env,
     )
 

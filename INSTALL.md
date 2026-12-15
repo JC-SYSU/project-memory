@@ -4,18 +4,18 @@
 
 ## Agent workflow
 
-Detect the OS, clients and any previous installation. Keep existing checkouts intact. Use a new directory for [v2026.12.14.3](https://github.com/JC-SYSU/project-memory/releases/tag/v2026.12.14.3). On Windows or Linux extract the [headless source package](https://github.com/JC-SYSU/project-memory/releases/download/v2026.12.14.3/project-memory-core-v2026.12.14.3.zip) and check that the hidden Claude plugin manifest is present. GitHub's automatic source archives include the macOS reader. Another way to fetch only the core files is a filtered Git checkout.
+Detect the OS, clients and any previous installation. Keep existing checkouts intact. Use a new directory for [v2026.12.14.4](https://github.com/JC-SYSU/project-memory/releases/tag/v2026.12.14.4). On Windows or Linux extract the [headless source package](https://github.com/JC-SYSU/project-memory/releases/download/v2026.12.14.4/project-memory-core-v2026.12.14.4.zip) and check that the hidden Claude plugin manifest is present. GitHub's automatic source archives include the macOS reader. Another way to fetch only the core files is a filtered Git checkout.
 
 ```sh
-git clone --depth 1 --branch v2026.12.14.3 --filter=blob:none --no-checkout https://github.com/JC-SYSU/project-memory.git
+git clone --depth 1 --branch v2026.12.14.4 --filter=blob:none --no-checkout https://github.com/JC-SYSU/project-memory.git
 cd project-memory
 git sparse-checkout init --cone
 git sparse-checkout set src scripts native cc-integration skills prompts templates tests tools docs
-git checkout --detach v2026.12.14.3
+git checkout --detach v2026.12.14.4
 git describe --tags --exact-match
 ```
 
-For the complete macOS version use `git clone --depth 1 --branch v2026.12.14.3 https://github.com/JC-SYSU/project-memory.git` and enter the checkout. Run the preview, explain the affected paths, the change to compaction and possible provider charges. Apply with the user's authorization. Walk the user through each pending action one at a time. Before asking them to restart, give them the checkout path and the next check command. Resume with checks after restart. Report automatic checks, manual outcomes and outstanding work separately.
+For the complete macOS version use `git clone --depth 1 --branch v2026.12.14.4 https://github.com/JC-SYSU/project-memory.git` and enter the checkout. Run the preview, explain the affected paths, the change to compaction and possible provider charges. Apply with the user's authorization. Walk the user through each pending action one at a time. Before asking them to restart, give them the checkout path and the next check command. Resume with checks after restart. Report automatic checks, manual outcomes and outstanding work separately.
 
 ## Requirements
 
@@ -36,6 +36,10 @@ python3 scripts/install.py --check
 Clients are detected via PATH and known macOS desktop bundles. Specify `--client codex`, `--client claude` or `--client both` when needed. `--no-skill` skips continue-session and `--no-route-hook` skips the Claude session reading router. Keep the same options on subsequent installs. The installer copies selected sources to `~/.memory-palace-runtime/releases/<id>`, creates a private venv, builds the native components, and runs an isolated smoke test before registering links, hooks and MCP. The source checkout is retained.
 
 Exit 0 from apply means installation completed. A check returns 0 when its automated gates pass, 2 for pending steps and 1 for errors. Check with the user before running paid probes or processing historical sessions.
+
+## Windows upgrade from v2026.12.14.3
+
+Follow the same upgrade steps below. This build starts runtime refresh, worker and health processes without a console. Restart clients and reconnect MCP after upgrading. Check for window flashes and focus changes during prompts, recall, reading, handoff, compaction and exit. Client launchers and interactive terminals remain under their own control.
 
 ## Windows upgrade from v2026.12.14.2
 

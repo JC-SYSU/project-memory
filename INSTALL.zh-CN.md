@@ -11,19 +11,19 @@
 
 ### 获取源码
 
-本次发布为 [v2026.12.14.3](https://github.com/JC-SYSU/project-memory/releases/tag/v2026.12.14.3)。已有用户先阅读下方「旧版升级」。从独立空目录开始，不在旧安装里执行 `git pull`。
+本次发布为 [v2026.12.14.4](https://github.com/JC-SYSU/project-memory/releases/tag/v2026.12.14.4)。已有用户先阅读下方「旧版升级」。从独立空目录开始，不在旧安装里执行 `git pull`。
 
-- Windows 和 Linux 可以直接下载 [无 GUI 核心源码包](https://github.com/JC-SYSU/project-memory/releases/download/v2026.12.14.3/project-memory-core-v2026.12.14.3.zip)，解压后进入含 `scripts/install.py` 的目录。确认保留了 `cc-integration/session-snapshot-compact/.claude-plugin/plugin.json`。不要选 GitHub 自动生成的完整 Source code 包。
-- macOS 完整版执行 `git clone --depth 1 --branch v2026.12.14.3 https://github.com/JC-SYSU/project-memory.git`，进入新目录。如只取核心包，预览和应用时都加 `--no-app`。
+- Windows 和 Linux 可以直接下载 [无 GUI 核心源码包](https://github.com/JC-SYSU/project-memory/releases/download/v2026.12.14.4/project-memory-core-v2026.12.14.4.zip)，解压后进入含 `scripts/install.py` 的目录。确认保留了 `cc-integration/session-snapshot-compact/.claude-plugin/plugin.json`。不要选 GitHub 自动生成的完整 Source code 包。
+- macOS 完整版执行 `git clone --depth 1 --branch v2026.12.14.4 https://github.com/JC-SYSU/project-memory.git`，进入新目录。如只取核心包，预览和应用时都加 `--no-app`。
 
 也可以用以下 Git 命令仅获取核心源码。Windows 使用 PowerShell。如果服务端不支持文件过滤，改用上面的核心包。
 
 ```sh
-git clone --depth 1 --branch v2026.12.14.3 --filter=blob:none --no-checkout https://github.com/JC-SYSU/project-memory.git
+git clone --depth 1 --branch v2026.12.14.4 --filter=blob:none --no-checkout https://github.com/JC-SYSU/project-memory.git
 cd project-memory
 git sparse-checkout init --cone
 git sparse-checkout set src scripts native cc-integration skills prompts templates tests tools docs
-git checkout --detach v2026.12.14.3
+git checkout --detach v2026.12.14.4
 git describe --tags --exact-match
 ```
 
@@ -50,6 +50,10 @@ python3 scripts/install.py --check
 `--apply` 返回 0 表示安装完成，可能仍有提示。`--check` 返回 0 表示自动检查通过，1 表示故障，2 表示待操作。它检查配置、软链、快照后端、真实 stdio MCP 合成数据召回、压缩程序、可用的客户端信任状态及快照回执。真实客户端回答质量与模型服务连通性单独验收。
 
 ### 旧版升级
+
+#### Windows 从 v2026.12.14.3 继续
+
+本版减少后台刷新、队列唤醒和健康检查引发的控制台窗口。使用下方同一升级流程，保留原有信任、权限和抽取选择。升级后完整退出再启动客户端，重新连接 MCP。请分别观察普通消息、召回、读取与接续、压缩和退出是否仍有黑窗或焦点变化。若仍有闪窗，记录客户端版本、操作与出现时机，避免上传会话或密钥。
 
 #### Windows 从 v2026.12.14.2 继续
 

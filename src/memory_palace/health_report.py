@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 
+from .background import BACKGROUND_FLAGS
 from .job_queue import JOB_STATES
 
 __all__ = [
@@ -227,6 +228,7 @@ def detect_drainer(
     try:
         completed = subprocess.run(
             ["ps", "-eo", "args="],
+            creationflags=BACKGROUND_FLAGS,
             capture_output=True,
             text=True,
             timeout=2,
