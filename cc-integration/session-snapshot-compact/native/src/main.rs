@@ -163,11 +163,128 @@ fn read_input(inbox: &Path) -> Result<Input, String> {
 
 fn compact(input: &Input, started: Instant) -> Result<Value, String> {
     let budget = context_budget(input);
-    let full_text = snapshot_text(input);
+    let dir = snapshot_dir(input);
+    // The engine passes only the messages added since the previous compaction:
+    // earlier history and the injected replacement are not in `e.messages`.
+    // Chain the newest stored snapshot in as the history prefix so a second
+    // compaction does not drop everything before the previous one.
+    let (previous_path, previous) = load_previous_sections(&dir)?;
+    let sections = merge_sections(input, previous);
+    let full_text = snapshot_text(input, &sections);
     let path = store_snapshot(input, &full_text)?;
-    let text = build_replacement(input, &full_text, &path, budget);
-    write_run_record(input, &full_text, &text, &path, budget, started)?;
+    let text = build_replacement(input, &sections, &full_text, &path, budget);
+    write_run_record(input, &sections, &full_text, &text, &path, budget, started, previous_path)?;
     Ok(json!([{ "role": "user", "text": text, "toolUses": [] }]))
+}
+
+fn snapshot_dir(input: &Input) -> PathBuf {
+    input
+        .home
+        .join(".memory-palace-runtime/data/claude-snapshots")
+        .join(sanitize(&input.session_id))
+}
+
+// One kept message: deshelled user/assistant text with a stable index.
+struct Section {
+    index: usize,
+    role: String,
+    text: String,
+}
+
+impl Section {
+    fn render(&self) -> String {
+        format!("## [{}] {}\n{}", self.index, self.role, self.text)
+    }
+}
+
+// Load the newest stored snapshot for this session. A read failure fails
+// closed: skipping the compaction beats silently dropping the history.
+fn load_previous_sections(dir: &Path) -> Result<(Option<PathBuf>, Vec<Section>), String> {
+    let mut snapshots: Vec<PathBuf> = match fs::read_dir(dir) {
+        Ok(entries) => entries
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("snapshot-") && name.ends_with(".md"))
+            })
+            .collect(),
+        Err(_) => return Ok((None, Vec::new())), // no directory: first compaction
+    };
+    snapshots.sort();
+    let Some(latest) = snapshots.pop() else {
+        return Ok((None, Vec::new()));
+    };
+    let text = fs::read_to_string(&latest)
+        .map_err(|error| format!("cannot read previous snapshot {}: {error}", latest.display()))?;
+    Ok((Some(latest), parse_snapshot_sections(&text)))
+}
+
+// Parse a stored snapshot back into sections. Accepts the current deshelled
+// format and the earlier format that embedded tool calls/results;
+// `### tool_use` / `### tool_result` sub-sections are stripped so history from
+// an old-format snapshot is deshelled on the way in.
+fn parse_snapshot_sections(text: &str) -> Vec<Section> {
+    let mut sections = Vec::new();
+    let mut current: Option<Section> = None;
+    let mut skipping_tools = false;
+    for line in text.lines() {
+        if line.starts_with("## [") {
+            if let Some(section) = current.take() {
+                sections.push(section);
+            }
+            skipping_tools = false;
+            current = line
+                .strip_prefix("## [")
+                .and_then(|rest| rest.split_once(']'))
+                .and_then(|(number, role)| {
+                    number.trim().parse::<usize>().ok().map(|index| Section {
+                        index,
+                        role: role.trim().to_string(),
+                        text: String::new(),
+                    })
+                });
+            continue;
+        }
+        if line.starts_with("### tool_use") || line.starts_with("### tool_result") {
+            skipping_tools = true;
+            continue;
+        }
+        // Any other line — including a markdown `###` heading inside message
+        // text — is body content; only a new `## [` section ends tool skipping.
+        if skipping_tools {
+            continue;
+        }
+        if let Some(section) = current.as_mut() {
+            if !section.text.is_empty() {
+                section.text.push('\n');
+            }
+            section.text.push_str(line);
+        }
+    }
+    if let Some(section) = current.take() {
+        sections.push(section);
+    }
+    sections
+        .into_iter()
+        .filter(|section| !section.text.trim().is_empty())
+        .collect()
+}
+
+// Previous snapshot sections keep their indices; new messages continue after
+// the highest one. The previous snapshot is always the full history, so taking
+// only the newest file cannot duplicate sections.
+fn merge_sections(input: &Input, previous: Vec<Section>) -> Vec<Section> {
+    let mut sections = previous;
+    let mut next = sections.iter().map(|section| section.index).max().map_or(0, |max| max + 1);
+    for message in &input.messages {
+        if let Some(section) = message_section(message, next) {
+            next += 1;
+            sections.push(section);
+        }
+    }
+    sections
 }
 
 fn context_budget(input: &Input) -> usize {
@@ -186,117 +303,65 @@ fn context_budget(input: &Input) -> usize {
     DEFAULT_MAX_CONTEXT_CHARS
 }
 
-fn snapshot_text(input: &Input) -> String {
+fn snapshot_text(input: &Input, sections: &[Section]) -> String {
     let stamp = now_stamp();
-    let mut logical: Vec<String> = snapshot_header(input, &stamp);
+    let mut logical: Vec<String> = snapshot_header(input, sections, &stamp);
     logical.push(String::new());
-    for (index, message) in input.messages.iter().enumerate() {
-        logical.extend(render_message(message, index));
+    for section in sections {
+        logical.push(section.render());
         logical.push(String::new());
     }
     logical.join("\n")
 }
 
-fn snapshot_header(input: &Input, stamp: &str) -> Vec<String> {
-    let total_chars: usize = input
-        .messages
-        .iter()
-        .map(|message| message.get("text").and_then(Value::as_str).map(utf16_len).unwrap_or(0))
-        .sum();
+fn snapshot_header(input: &Input, sections: &[Section], stamp: &str) -> Vec<String> {
+    let total_chars: usize = sections.iter().map(|section| utf16_len(&section.text)).sum();
     vec![
         "# Session snapshot (compaction replacement)".to_string(),
         String::new(),
         format!("- Session: {}", input.session_id),
         format!("- Trigger: {}", input.trigger),
         format!("- Created: {stamp}"),
-        format!("- Messages: {}", input.messages.len()),
+        format!("- Messages: {}", sections.len()),
+        format!("- New messages in this compaction: {}", input.messages.len()),
         format!("- Text characters: {total_chars}"),
         String::new(),
-        "This file is the complete transcript snapshot. It replaces the compaction".to_string(),
-        "summary; no summary was generated.".to_string(),
+        "This file contains every user and assistant text message in the session.".to_string(),
+        "Tool calls and tool results are omitted (deshelled snapshot).".to_string(),
+        "It replaces the compaction summary; no summary was generated.".to_string(),
     ]
 }
 
-fn render_message(message: &Value, index: usize) -> Vec<String> {
+fn message_section(message: &Value, index: usize) -> Option<Section> {
+    // Deshelled snapshot: keep only user/assistant text. Tool calls and tool
+    // results are dropped entirely; a message with no text contributes nothing.
     let role = message.get("role").and_then(Value::as_str).unwrap_or("unknown");
-    let mut lines = vec![format!("## [{index}] {role}")];
-    if let Some(text) = message.get("text").and_then(Value::as_str) {
-        if !text.is_empty() {
-            lines.push(text.to_string());
-        }
+    let text = message.get("text").and_then(Value::as_str)?;
+    if text.trim().is_empty() {
+        return None;
     }
-
-    let mut answered: Vec<String> = Vec::new();
-    if let Some(uses) = message.get("toolUses").and_then(Value::as_array) {
-        for tool_use in uses {
-            let name = tool_use.get("tool").and_then(Value::as_str).unwrap_or("tool");
-            let id = tool_use.get("tool_use_id").and_then(Value::as_str);
-            let suffix = id.map(|id| format!(" ({id})")).unwrap_or_default();
-            lines.push(format!("### tool_use {name}{suffix}"));
-            lines.push("```json".to_string());
-            lines.push(safe_stringify(tool_use.get("input").unwrap_or(&Value::Object(Default::default()))));
-            lines.push("```".to_string());
-            if let Some(result) = tool_result_text(tool_use) {
-                if let Some(id) = id {
-                    answered.push(id.to_string());
-                }
-                let is_error = tool_use.get("isError").and_then(Value::as_bool).unwrap_or(false);
-                lines.push(if is_error {
-                    "### tool_result (error)".to_string()
-                } else {
-                    "### tool_result".to_string()
-                });
-                lines.push(result);
-            }
-        }
+    // A replacement injected by an earlier compaction of this mod carries the
+    // inline snapshot itself. History comes from the snapshot chain, so never
+    // reingest it as a normal message.
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("[SESSION SNAPSHOT") || trimmed.starts_with("[开头已压缩]") {
+        return None;
     }
-
-    if let Some(results) = message.get("toolResults").and_then(Value::as_array) {
-        for result in results {
-            let id = result.get("tool_use_id").and_then(Value::as_str);
-            if let Some(id) = id {
-                if answered.iter().any(|answered_id| answered_id == id) {
-                    continue;
-                }
-            }
-            let id_suffix = id.map(|id| format!(" ({id})")).unwrap_or_default();
-            let is_error = result.get("isError").and_then(Value::as_bool).unwrap_or(false);
-            let error_suffix = if is_error { " (error)" } else { "" };
-            lines.push(format!("### tool_result{id_suffix}{error_suffix}"));
-            let text = result
-                .get("text")
-                .and_then(Value::as_str)
-                .map(str::to_string)
-                .unwrap_or_else(|| {
-                    safe_stringify(result.get("result").unwrap_or(&Value::Null))
-                });
-            lines.push(text);
-        }
-    }
-    lines
+    Some(Section {
+        index,
+        role: role.to_string(),
+        text: text.to_string(),
+    })
 }
 
-fn tool_result_text(tool_use: &Value) -> Option<String> {
-    if let Some(text) = tool_use.get("text").and_then(Value::as_str) {
-        if !text.is_empty() {
-            return Some(text.to_string());
-        }
-    }
-    tool_use.get("result").map(|result| safe_stringify(result))
-}
-
-fn safe_stringify(value: &Value) -> String {
-    serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
-}
-
-fn build_replacement(input: &Input, full_text: &str, path: &Path, budget: usize) -> String {
+fn build_replacement(input: &Input, merged: &[Section], full_text: &str, path: &Path, budget: usize) -> String {
     let header = vec![
         "[SESSION SNAPSHOT — compaction replacement]".to_string(),
         "No summary was generated. This message replaces the conversation for the next context window."
             .to_string(),
         format!("Session: {}", input.session_id),
         format!("Trigger: {}", input.trigger),
-        format!("Messages: {}", input.messages.len()),
+        format!("Messages: {}", merged.len()),
         format!("Full snapshot: {}", path.display()),
     ];
     let head = header.join("\n");
@@ -306,12 +371,7 @@ fn build_replacement(input: &Input, full_text: &str, path: &Path, budget: usize)
 
     // Over budget: drop older messages from the front, keep the newest tail,
     // and mark the truncated start. The full file still holds every message.
-    let sections: Vec<String> = input
-        .messages
-        .iter()
-        .enumerate()
-        .map(|(index, message)| render_message(message, index).join("\n"))
-        .collect();
+    let sections: Vec<String> = merged.iter().map(Section::render).collect();
     let tail_budget = budget.saturating_sub(HEADER_RESERVE);
     let mut blocks: Vec<String> = Vec::new();
     let mut used = 0usize;
@@ -367,17 +427,14 @@ fn render_tail(
     }
     lines.push(format!("Session: {}", input.session_id));
     lines.push(format!("Trigger: {}", input.trigger));
-    lines.push(format!("Messages: {}", input.messages.len()));
+    lines.push(format!("Messages: {}", omitted + blocks.len()));
     lines.push(format!("Full snapshot: {}", path.display()));
     format!("{}\n\n{}", lines.join("\n"), blocks.join("\n\n"))
 }
 
 fn store_snapshot(input: &Input, full_text: &str) -> Result<PathBuf, String> {
     let stamp = now_stamp();
-    let dir = input
-        .home
-        .join(".memory-palace-runtime/data/claude-snapshots")
-        .join(sanitize(&input.session_id));
+    let dir = snapshot_dir(input);
     fs::create_dir_all(&dir).map_err(|error| format!("snapshot dir failed: {error}"))?;
     let _ = set_mode(&dir, 0o700);
     let path = dir.join(format!(
@@ -391,20 +448,21 @@ fn store_snapshot(input: &Input, full_text: &str) -> Result<PathBuf, String> {
 
 fn write_run_record(
     input: &Input,
+    sections: &[Section],
     full_text: &str,
     replacement: &str,
     path: &Path,
     budget: usize,
     started: Instant,
+    previous_path: Option<PathBuf>,
 ) -> Result<(), String> {
-    let dir = input
-        .home
-        .join(".memory-palace-runtime/data/claude-snapshots")
-        .join(sanitize(&input.session_id));
+    let dir = snapshot_dir(input);
     fs::create_dir_all(&dir).map_err(|error| format!("snapshot dir failed: {error}"))?;
     let record = json!({
         "trigger": input.trigger,
         "messages": input.messages.len(),
+        "totalSections": sections.len(),
+        "previousSnapshot": previous_path.map(|path| path.display().to_string()),
         "snapshotChars": utf16_len(full_text),
         "snapshotLines": full_text.split('\n').count(),
         "budget": budget,
@@ -522,10 +580,16 @@ mod tests {
         ]
     }
 
+    fn merged(input: &Input) -> Vec<Section> {
+        merge_sections(input, Vec::new())
+    }
+
     #[test]
     fn full_snapshot_fits() {
+        let input = input(small_messages(), None, None);
         let text = build_replacement(
-            &input(small_messages(), None, None),
+            &input,
+            &merged(&input),
             "# FULL SNAPSHOT\n\nSNAP_TEST_1",
             Path::new("/tmp/snapshot.md"),
             100_000,
@@ -542,8 +606,9 @@ mod tests {
         let mut messages = small_messages();
         messages.push(json!({"role": "user", "text": "最近的内容".repeat(1_000), "toolUses": []}));
         let input = input(messages, None, None);
-        let full = snapshot_text(&input);
-        let text = build_replacement(&input, &full, Path::new("/tmp/snapshot.md"), 4_000);
+        let merged = merged(&input);
+        let full = snapshot_text(&input, &merged);
+        let text = build_replacement(&input, &merged, &full, Path::new("/tmp/snapshot.md"), 4_000);
         assert!(text.starts_with("[开头已压缩]"));
         assert!(text.contains("最近的内容"));
         assert!(text.contains("Full snapshot"));
@@ -562,15 +627,33 @@ mod tests {
     }
 
     #[test]
-    fn tool_calls_and_results_are_rendered() {
-        let lines = render_message(&small_messages()[1], 1);
-        let text = lines.join("\n");
+    fn tool_calls_and_results_are_dropped() {
+        let section = message_section(&small_messages()[1], 1).expect("text section");
+        let text = section.render();
         assert!(text.contains("## [1] assistant"));
-        assert!(text.contains("### tool_use Read (tool-1)"));
-        assert!(text.contains("```json"));
-        assert!(text.contains("\"file_path\": \"README.md\""));
-        assert!(text.contains("### tool_result"));
-        assert!(text.contains("README contents"));
+        assert!(text.contains("Reading the project files."));
+        assert!(!text.contains("tool_use"));
+        assert!(!text.contains("README contents"));
+        assert!(!text.contains("file_path"));
+    }
+
+    #[test]
+    fn tool_only_messages_are_skipped() {
+        let mut messages = small_messages();
+        messages.push(json!({"role": "assistant", "text": "", "toolUses": [
+            {"tool_use_id": "tool-9", "tool": "Bash", "input": {"command": "ls"}, "text": "file-a"}
+        ]}));
+        messages.push(json!({"role": "user", "toolResults": [
+            {"tool_use_id": "tool-9", "text": "file-a"}
+        ]}));
+        let input = input(messages, None, None);
+        let full = snapshot_text(&input, &merged(&input));
+        assert!(full.contains("## [2] user"));
+        assert!(!full.contains("## [3]"));
+        assert!(!full.contains("## [4]"));
+        assert!(!full.contains("tool_use"));
+        assert!(!full.contains("tool_result"));
+        assert!(!full.contains("file-a"));
     }
 
     #[test]
@@ -578,10 +661,70 @@ mod tests {
         let mut messages = small_messages();
         messages.push(json!({"role": "user", "text": "中文🙂内容".repeat(2_000), "toolUses": []}));
         let input = input(messages, None, Some(2_500.0));
-        let full = snapshot_text(&input);
-        let text = build_replacement(&input, &full, Path::new("/tmp/snapshot-😀.md"), 2_500);
+        let merged = merged(&input);
+        let full = snapshot_text(&input, &merged);
+        let text = build_replacement(&input, &merged, &full, Path::new("/tmp/snapshot-😀.md"), 2_500);
         assert!(!text.is_empty());
         assert!(utf16_len(&text) <= 2_500 || text.starts_with("[开头已压缩]"));
+    }
+
+    #[test]
+    fn second_compaction_merges_previous_snapshot() {
+        let previous = vec![
+            Section { index: 0, role: "user".into(), text: "原始任务 PROBE_TASK_1".into() },
+            Section { index: 1, role: "assistant".into(), text: "第一轮回复".into() },
+        ];
+        let messages = vec![
+            json!({"role": "user", "text": "新的指令", "toolUses": []}),
+            json!({"role": "assistant", "text": "新的回复", "toolUses": [
+                {"tool_use_id": "t", "tool": "Bash", "input": {"command": "ls"}, "text": "noise"}
+            ]}),
+        ];
+        let input = input(messages, None, None);
+        let merged = merge_sections(&input, previous);
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged[2].index, 2);
+        assert_eq!(merged[3].index, 3);
+        let full = snapshot_text(&input, &merged);
+        assert!(full.contains("PROBE_TASK_1"));
+        assert!(full.contains("新的指令"));
+        assert!(!full.contains("noise"));
+        let text = build_replacement(&input, &merged, &full, Path::new("/tmp/snapshot.md"), 100_000);
+        assert!(text.contains("PROBE_TASK_1"));
+        assert!(text.contains("Messages: 4"));
+    }
+
+    #[test]
+    fn legacy_snapshot_tool_sections_are_stripped() {
+        let legacy = "# Session snapshot (compaction replacement)\n\n- Messages: 4\n\n\
+## [0] user\n原始任务文本\n### 用户自己的小节标题\n\n\
+## [1] assistant\n我先读取文件。\n### tool_use Read (tool-1)\n```json\n{\"file_path\": \"README.md\"}\n```\n### tool_result (tool-1)\nREADME 全部内容\n### 工具输出里的标题\n\n\
+## [2] user\n\n### tool_result (tool-2)\n只有工具结果\n\n\
+## [3] user\n后续指令\n";
+        let sections = parse_snapshot_sections(legacy);
+        assert_eq!(sections.len(), 3);
+        assert_eq!(sections[0].index, 0);
+        assert_eq!(sections[2].index, 3);
+        assert!(sections[0].text.contains("### 用户自己的小节标题"));
+        assert!(sections[1].text.contains("我先读取文件。"));
+        for section in &sections {
+            assert!(!section.text.contains("README"));
+            assert!(!section.text.contains("只有工具结果"));
+            assert!(!section.text.contains("工具输出里的标题"));
+        }
+    }
+
+    #[test]
+    fn injected_replacement_is_not_reingested() {
+        let messages = vec![
+            json!({"role": "user", "text": "[SESSION SNAPSHOT — compaction replacement]\n\n旧快照内容", "toolUses": []}),
+            json!({"role": "user", "text": "[开头已压缩]\n快照超过内联预算", "toolUses": []}),
+            json!({"role": "user", "text": "真正的新消息", "toolUses": []}),
+        ];
+        let input = input(messages, None, None);
+        let merged = merge_sections(&input, Vec::new());
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].text, "真正的新消息");
     }
 
     #[test]
