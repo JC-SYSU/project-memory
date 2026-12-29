@@ -113,3 +113,109 @@ pub fn refresh(home: &Path, project: &str, cancel: &impl Fn() -> bool) -> R<Valu
         "updated_sessions":updated,"sessions":sessions,"failures":failures}),
     )
 }
+
+// Read-only on-disk attribution for a single session id. Used when a session is
+// moved or resumed under a different cwd than session_meta.cwd. Writes nothing
+// to SQLite.
+pub fn resolve_session_project(
+    home: &Path,
+    session_id: &str,
+    client: &str,
+    cancel: &dyn Fn() -> bool,
+) -> R<Value> {
+    if session_id.is_empty() || session_id.contains('\0') {
+        return Ok(json!({"status": "not_found"}));
+    }
+    let cancel_cb = || cancel();
+    let (groups, excluded) = discover::snapshot_sources(home, &cancel_cb)?;
+    let mut found = std::collections::BTreeSet::<String>::new();
+    let mut excluded_projects = std::collections::BTreeSet::<String>::new();
+    for ((p, id, c), _) in &groups {
+        if id == session_id && *c == client {
+            found.insert(p.clone());
+        }
+    }
+    for (p, id, c) in &excluded {
+        if id == session_id && *c == client {
+            excluded_projects.insert(p.clone());
+        }
+    }
+    found.retain(|p| !excluded_projects.contains(p));
+    if found.len() == 1 {
+        let p = found.into_iter().next().unwrap();
+        if !Path::new(&p).is_absolute() || p.contains('\0') {
+            return Ok(json!({"status": "not_found"}));
+        }
+        return Ok(json!({"status": "ok", "project": p}));
+    }
+    if found.len() > 1 {
+        return Ok(json!({"status": "ambiguous", "projects": found.into_iter().collect::<Vec<_>>()}));
+    }
+    if !excluded_projects.is_empty() {
+        return Ok(json!({"status": "excluded", "projects": excluded_projects.into_iter().collect::<Vec<_>>()}));
+    }
+    Ok(json!({"status": "not_found"}))
+}
+
+#[cfg(test)]
+mod session_resolve_tests {
+    use super::*;
+    use std::fs;
+
+    fn make_home(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let base = std::env::temp_dir().join(format!("session-resolve-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let home = base.join("home");
+        let proj_a = base.join("proj-a");
+        let proj_b = base.join("proj-b");
+        for d in [&home, &proj_a, &proj_b] {
+            fs::create_dir_all(d).unwrap();
+        }
+        (home, proj_a, proj_b)
+    }
+
+    fn write_session(home: &Path, sub: &str, id: &str, cwd: &Path, source: &str) {
+        let dir = home.join(".codex/sessions").join(sub);
+        fs::create_dir_all(&dir).unwrap();
+        let body = format!(
+            "{{\"timestamp\":\"2026-12-01T00:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"cwd\":\"{}\",\"source\":\"{source}\"}}}}\n\
+             {{\"timestamp\":\"2026-12-01T00:00:01Z\",\"type\":\"response_item\",\"payload\":{{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{{\"type\":\"output_text\",\"text\":\"text\"}}]}}}}\n",
+            cwd.display()
+        );
+        fs::write(dir.join(format!("rollout-{sub}-{id}.jsonl")), body).unwrap();
+    }
+
+    #[test]
+    fn resolves_project_across_directories() {
+        let (home, proj_a, proj_b) = make_home("ok");
+        write_session(&home, "a", "s-a", &proj_a, "cli");
+        write_session(&home, "b", "s-b", &proj_b, "cli");
+        let r = resolve_session_project(&home, "s-b", "codex", &|| false).unwrap();
+        assert_eq!(r["status"], "ok");
+        assert_eq!(r["project"], proj_b.to_string_lossy().as_ref());
+        let _ = fs::remove_dir_all(home.parent().unwrap());
+    }
+
+    #[test]
+    fn distinguishes_not_found_excluded_and_ambiguous() {
+        let (home, proj_a, proj_b) = make_home("edges");
+        write_session(&home, "a", "s-exec", &proj_a, "exec");
+        write_session(&home, "b", "s-dup", &proj_a, "cli");
+        write_session(&home, "c", "s-dup", &proj_b, "cli");
+        assert_eq!(
+            resolve_session_project(&home, "missing-id", "codex", &|| false).unwrap()["status"],
+            "not_found"
+        );
+        assert_eq!(
+            resolve_session_project(&home, "s-exec", "codex", &|| false).unwrap()["status"],
+            "excluded"
+        );
+        assert_eq!(
+            resolve_session_project(&home, "s-dup", "codex", &|| false).unwrap()["status"],
+            "ambiguous"
+        );
+        assert!(!crate::platform::archive(&home).join(snapshot::NAME).exists());
+        let _ = fs::remove_dir_all(home.parent().unwrap());
+    }
+}

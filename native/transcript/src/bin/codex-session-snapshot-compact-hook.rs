@@ -21,13 +21,13 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-// Fixed conservative equivalent of 20k GPT tokens: the GPT-series
-// Chinese-dominant lower bound is 120k chars per 100k tokens, so
-// 20k tokens -> 24k chars. A fixed char cap must use the densest
-// (lowest chars/token) case; English/code text stays well under 20k tokens.
-const MAX_INLINE_CHARS: usize = 24_000;
+// Inline budget 35,000 chars (raised from 24,000 on 2026-12-29). At the
+// GPT-series Chinese-dominant lower bound (120k chars per 100k tokens),
+// 35k chars is ~29k tokens, still well inside the model window. The env var
+// can only lower the cap.
+const MAX_INLINE_CHARS: usize = 35_000;
 const MIN_INLINE_CHARS: usize = 4_000;
-const MAX_INLINE_LIMIT: usize = 24_000;
+const MAX_INLINE_LIMIT: usize = 35_000;
 const HEADER_RESERVE: usize = 900;
 const WAIT: Duration = Duration::from_secs(2);
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(20);
@@ -108,18 +108,33 @@ fn main() {
 fn compact(session: &str, project: &str, started: Instant) -> Result<(), String> {
     let home = home_dir();
     let db = shared_db(&home);
-    let _ticket = wait_for_ready(&home, &db, project, session)?;
-    let rows = read_rows(&db, project, session)?;
+    // Fast path: session is indexed under event.cwd. Fallback: Codex sessions
+    // moved to another project directory (or Desktop agent threads) carry an
+    // event.cwd that differs from session_meta.cwd, which keys the snapshot
+    // database. Resolve the attribution on disk and run the normal refresh.
+    let (path_used, via_fallback) = match wait_for_ready(&home, &db, project, session) {
+        Ok(_) => (project.to_string(), false),
+        Err(fast_error) => {
+            let target = resolve_session_path(&home, session)
+                .map_err(|fallback_error| format!("{fast_error}; {fallback_error}"))?;
+            wait_for_ready(&home, &db, &target, session)
+                .map_err(|error| format!("{error} (resolved project {target} for cwd {project})"))?;
+            (target, true)
+        }
+    };
+    let rows = read_rows(&db, &path_used, session)?;
     if rows.is_empty() {
         return Err("snapshot has no messages for this session".into());
     }
-    let full_path = write_full(&home, session, project, &rows)?;
+    let full_path = write_full(&home, session, &path_used, &rows)?;
     let budget = budget();
-    let context = build_inline(session, project, &rows, &full_path, budget);
+    let context = build_inline(session, &path_used, &rows, &full_path, budget);
     log(json!({
         "status": "injected",
         "session": session,
         "project": project,
+        "snapshotProject": path_used,
+        "viaAttributionFallback": via_fallback,
         "rows": rows.len(),
         "chars": char_len(&context),
         "budget": budget,
@@ -128,6 +143,38 @@ fn compact(session: &str, project: &str, started: Instant) -> Result<(), String>
     }));
     emit(&context);
     Ok(())
+}
+
+// Parse the read-only resolve_session_project ticket into either a unique
+// project path or a precise failure reason. Pure for unit tests.
+fn parse_attribution(value: &Value) -> Result<String, String> {
+    let status = value.get("status").and_then(Value::as_str).unwrap_or("");
+    match status {
+        "ok" => {
+            let project = value.get("project").and_then(Value::as_str).unwrap_or("");
+            if Path::new(project).is_absolute() && !project.is_empty() {
+                Ok(project.to_string())
+            } else {
+                Err("attribution ok with invalid project".into())
+            }
+        }
+        "not_found" => Err("attribution not_found on disk".into()),
+        "excluded" => Err("attribution excluded (subagent/exec source)".into()),
+        "ambiguous" => {
+            let count = value.get("projects").and_then(Value::as_array).map_or(0, Vec::len);
+            Err(format!("attribution ambiguous ({count} distinct project paths)"))
+        }
+        other => Err(format!("unexpected attribution status: {other}")),
+    }
+}
+
+fn resolve_session_path(home: &Path, session: &str) -> Result<String, String> {
+    let deadline = Instant::now() + REFRESH_TIMEOUT;
+    let value = snapshot_backend::resolve_session_project(home, session, "codex", &|| {
+        Instant::now() >= deadline
+    })
+    .map_err(|error| format!("attribution resolve failed: {error}"))?;
+    parse_attribution(&value)
 }
 
 fn home_dir() -> PathBuf {
@@ -141,9 +188,11 @@ fn shared_db(home: &Path) -> PathBuf {
 }
 
 fn budget() -> usize {
-    std::env::var("CODEX_SNAPSHOT_COMPACT_MAX_CHARS")
-        .ok()
-        .and_then(|raw| raw.parse::<usize>().ok())
+    budget_from(std::env::var("CODEX_SNAPSHOT_COMPACT_MAX_CHARS").ok().as_deref())
+}
+
+fn budget_from(raw: Option<&str>) -> usize {
+    raw.and_then(|value| value.parse::<usize>().ok())
         .map(|value| value.clamp(MIN_INLINE_CHARS, MAX_INLINE_LIMIT))
         .unwrap_or(MAX_INLINE_CHARS)
 }
@@ -643,6 +692,33 @@ mod tests {
         assert!(text.starts_with("[开头已压缩]"));
         assert!(text.contains("最近的内容"));
         assert!(char_len(&text) <= 4_000);
+    }
+
+    #[test]
+    fn budget_defaults_to_35k_and_override_cannot_exceed() {
+        assert_eq!(budget_from(None), 35_000);
+        assert_eq!(budget_from(Some("20000")), 20_000);
+        assert_eq!(budget_from(Some("80000")), 35_000);
+        assert_eq!(budget_from(Some("1000")), 4_000);
+        assert_eq!(budget_from(Some("bad")), 35_000);
+    }
+
+    #[test]
+    fn attribution_status_mapping_is_distinct() {
+        assert_eq!(
+            parse_attribution(&json!({"status": "ok", "project": "/tmp/proj"})).unwrap(),
+            "/tmp/proj"
+        );
+        assert!(parse_attribution(&json!({"status": "not_found"}))
+            .unwrap_err()
+            .contains("not_found"));
+        assert!(parse_attribution(&json!({"status": "excluded", "projects": ["/tmp/p"]}))
+            .unwrap_err()
+            .contains("excluded"));
+        assert!(parse_attribution(&json!({"status": "ambiguous", "projects": ["/a", "/b"]}))
+            .unwrap_err()
+            .contains("2 distinct"));
+        assert!(parse_attribution(&json!({"status": "ok", "project": "relative"})).is_err());
     }
 
     #[test]
