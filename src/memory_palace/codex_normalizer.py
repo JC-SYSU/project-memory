@@ -80,7 +80,6 @@ def normalize_capture(
     path: str | PathLike[str],
     start_line: int = 1,
     *,
-    start_ordinal: int | None = None,
     fork_cutoff: int | None = None,
     fork_edge: dict[str, Any] | None = None,
 ) -> tuple[NormalizedMessage, ...]:
@@ -89,9 +88,7 @@ def normalize_capture(
     Only the two frozen visible carriers are retained.  A malformed JSON line
     raises ``NormalizationError`` before any result is returned.
 
-    ``start_ordinal`` skips records whose Codex thread-global ``ordinal`` is at
-    or below the already-consumed boundary.  ``start_line`` remains the line
-    cursor for Claude Code, ChatGPT, and legacy Codex captures.
+    ``start_line`` is the line cursor.
 
     ``fork_cutoff`` explicitly drops visible records whose ``ordinal`` is at or
     after that fork point.  When omitted, ``fork_edge`` or the project-local
@@ -149,10 +146,6 @@ def normalize_capture(
     for source_line, record in parsed:
         if source_line < start_line or not isinstance(record, dict):
             continue
-        if start_ordinal is not None:
-            ordinal = _record_ordinal(record)
-            if ordinal is not None and ordinal <= start_ordinal:
-                continue
 
         message = _normalize_record(
             record,
@@ -234,7 +227,7 @@ def _normalize_record(
 
     # Claude Code captures mark messages on a superseded /rewind branch with
     # an explicit ``active: false``.  They keep their line position for cursor
-    # stability but never enter a Window.
+    # stability but never enter the visible transcript.
     if record.get("active") is False:
         return None
 

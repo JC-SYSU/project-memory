@@ -98,7 +98,6 @@ struct ProjectDossier:View{
                 Divider()
                 VStack(spacing:2){
                     metric("收录会话","\(lib.sessions.count) 场",emphasis:true)
-                    metric("记忆数量","\(project.memories) 条",emphasis:true)
                     let time=lib.sessions.first?.time ?? 0
                     metric("上一次互动",time>0 ? Date(timeIntervalSince1970:time).formatted(date:.abbreviated,time:.shortened):lib.indexing ? "正在索引…" : lib.sessions.isEmpty ? "尚无互动":"时间未知")
                     let source=lib.sessionSources

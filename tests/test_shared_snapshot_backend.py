@@ -1,6 +1,5 @@
 """Real Rust subprocesses and SQLite transactions against an isolated HOME."""
 import concurrent.futures
-from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -14,7 +13,7 @@ from unittest.mock import patch
 from memory_palace import session_snapshot_recall as recall
 
 ROOT = Path(__file__).resolve().parents[1]
-BINARY = ROOT / 'native/transcript/target/release' / ('snapshot-backend.exe' if os.name == 'nt' else 'snapshot-backend')
+BINARY = ROOT / 'native/transcript/target/release/snapshot-backend'
 SID = '00000000-0000-0000-0000-000000000001'
 
 
@@ -27,7 +26,7 @@ class SharedSnapshotTests(unittest.TestCase):
         self.project.mkdir(parents=True)
         self.source = self.home / '.claude/projects/test' / (SID + '.jsonl')
         self.source.parent.mkdir(parents=True)
-        self.env = patch.dict(os.environ, {'HOME': str(self.home), 'USERPROFILE': str(self.home),
+        self.env = patch.dict(os.environ, {'HOME': str(self.home),
                                          'MEMORY_SNAPSHOT_BACKEND': str(BINARY)})
         self.env.start()
         self.addCleanup(self.env.stop)
@@ -37,14 +36,15 @@ class SharedSnapshotTests(unittest.TestCase):
         return json.dumps(dict(type='user', origin=dict(kind='human'), cwd=str(self.project),
                               timestamp='2026-12-12T00:00:00Z', message=dict(content=text))) + '\n'
 
-    def request(self, ok=True):
-        result = subprocess.run([str(BINARY), 'refresh', str(self.home), str(self.project)],
-                                capture_output=True, encoding="utf-8", timeout=30)
+    def request(self, ok=True, project=None):
+        target = str(project if project is not None else self.project)
+        result = subprocess.run([str(BINARY), 'refresh', str(self.home), target],
+                                capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
         return json.loads(result.stdout if ok else result.stderr)
 
     def state(self):
-        with closing(sqlite3.connect(recall.shared_path())) as db:
+        with sqlite3.connect(recall.shared_path()) as db:
             return db.execute('SELECT revision,count FROM bodies WHERE id=?', (SID,)).fetchone(), \
                 db.execute('SELECT body FROM messages WHERE id=? ORDER BY ord', (SID,)).fetchall()
 
@@ -65,6 +65,18 @@ class SharedSnapshotTests(unittest.TestCase):
         self.assertEqual(recall.recall(str(self.project), 'snapshotrewrite')['returned_count'], 1)
         with self.assertRaisesRegex(recall.SnapshotRecallError, 'address_stale'):
             recall.read_message(str(self.project), address, 0)
+
+    def test_snapshot_backend_standalone_without_extraction_database(self):
+        # SnapshotBackend must depend only on session transcripts and its own
+        # shared cache database, never on a project's legacy extraction DB.
+        self.assertFalse((self.project / '.memory-palace').exists())
+        ticket = self.request()
+        self.assertEqual(ticket['status'], 'ready')
+        self.assertEqual(ticket['updated_sessions'], 1)
+        self.assertFalse((self.project / '.memory-palace').exists())
+        result = recall.recall(str(self.project), 'baseline')
+        self.assertEqual(result['returned_count'], 1)
+        self.assertEqual(result['messages'][0]['body'], '共同快照 baseline')
 
     def test_partial_and_malformed_sources_preserve_committed_revision(self):
         self.request()
@@ -93,7 +105,7 @@ class SharedSnapshotTests(unittest.TestCase):
         path.parent.mkdir(parents=True)
         signature = json.dumps([[str(self.source), 0, 0, 0, 0, 0, 0, 0]])
         self.source.unlink()
-        with closing(sqlite3.connect(path)) as db, db:
+        with sqlite3.connect(path) as db:
             db.executescript("""
                 CREATE TABLE epoch(n INTEGER NOT NULL);
                 INSERT INTO epoch VALUES(9);
@@ -111,7 +123,7 @@ class SharedSnapshotTests(unittest.TestCase):
         self.assertEqual((ticket['epoch'], ticket['sessions'][0]['revision']), (10, 9))
         self.assertEqual(ticket['sessions'][0]['state'], 'missing')
         self.assertEqual(recall.recall(str(self.project), 'archivalmessage')['returned_count'], 1)
-        with closing(sqlite3.connect(path)) as db:
+        with sqlite3.connect(path) as db:
             self.assertEqual(db.execute('SELECT palace_title FROM bodies').fetchone()[0], 'Kept title')
 
     def test_first_build_failure_then_source_removal_recovers(self):
@@ -138,7 +150,6 @@ class SharedSnapshotTests(unittest.TestCase):
         self.source.write_text(self.line('恢复 snapshotbackonline'))
         self.assertEqual(recall.recall(str(self.project), 'snapshotbackonline')['returned_count'], 1)
 
-    @unittest.skipIf(os.name == "nt", "POSIX file modes")
     def test_permission_failure_is_distinct_and_recovers(self):
         self.request()
         before = self.state()
@@ -154,14 +165,14 @@ class SharedSnapshotTests(unittest.TestCase):
     def test_commit_failure_never_returns_ready_ticket(self):
         self.request()
         before = self.state()
-        with closing(sqlite3.connect(recall.shared_path())) as db, db:
+        with sqlite3.connect(recall.shared_path()) as db:
             epoch = db.execute('SELECT n FROM epoch').fetchone()
             db.execute("CREATE TRIGGER fail_epoch BEFORE UPDATE ON epoch BEGIN SELECT RAISE(ABORT,'fixture commit failed'); END")
         with self.source.open('a') as f:
             f.write(self.line('commit recovery'))
         self.assertEqual(self.request(ok=False)['status'], 'failed')
         self.assertEqual(self.state(), before)
-        with closing(sqlite3.connect(recall.shared_path())) as db, db:
+        with sqlite3.connect(recall.shared_path()) as db:
             self.assertEqual(db.execute('SELECT n FROM epoch').fetchone(), epoch)
             db.execute('DROP TRIGGER fail_epoch')
         self.assertEqual(self.request()['status'], 'ready')
@@ -173,7 +184,7 @@ class SharedSnapshotTests(unittest.TestCase):
         self.assertEqual(sum(t['updated_sessions'] for t in tickets), 1)
         self.assertEqual(len({t['sessions'][0]['revision'] for t in tickets}), 1)
         self.assertEqual(len({t['epoch'] for t in tickets}), 6)
-        with closing(sqlite3.connect(recall.shared_path())) as db:
+        with sqlite3.connect(recall.shared_path()) as db:
             self.assertEqual(db.execute('PRAGMA integrity_check').fetchone(), ('ok',))
         self.assertEqual(self.request()['updated_sessions'], 0)
 
@@ -182,7 +193,7 @@ class SharedSnapshotTests(unittest.TestCase):
             results = list(pool.map(lambda _: recall.recall(str(self.project), 'baseline'), range(6)))
         self.assertTrue(all(r['returned_count'] == 1 for r in results))
         self.assertEqual(len({r['snapshot_id'] for r in results}), 1)
-        with closing(sqlite3.connect(recall.index_path(str(self.project)))) as db:
+        with sqlite3.connect(recall.index_path(str(self.project))) as db:
             self.assertEqual(db.execute('PRAGMA integrity_check').fetchone(), ('ok',))
             self.assertEqual(db.execute('SELECT count(*) FROM messages').fetchone()[0], 1)
 
@@ -202,7 +213,7 @@ class SharedSnapshotTests(unittest.TestCase):
         self.assertTrue(message['truncated'])
         self.assertLessEqual(message['estimated_tokens'], 4000)
         self.assertEqual(self.state()[1][0][0], body)
-        with closing(sqlite3.connect(recall.index_path(str(self.project)))) as db:
+        with sqlite3.connect(recall.index_path(str(self.project))) as db:
             self.assertLess(len(db.execute('SELECT body FROM messages').fetchone()[0]), len(body))
         offset = message['next_offset']
         restored = message['body'][:-len(recall.VIEW_MARKER)]
@@ -285,6 +296,51 @@ class SharedSnapshotTests(unittest.TestCase):
         other = self.project.with_name('other')
         other.mkdir()
         self.assertEqual(recall.recall(str(other), 'baseline')['returned_count'], 0)
+
+
+    def _codex_state(self, session, cwd):
+        path = self.home / '.codex/state_5.sqlite'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(path) as db:
+            db.executescript("""
+                CREATE TABLE threads(id TEXT PRIMARY KEY, cwd TEXT NOT NULL, project_id TEXT);
+                CREATE TABLE project_roots(
+                    project_id TEXT NOT NULL, position INTEGER NOT NULL, path TEXT NOT NULL);
+            """)
+            db.execute('INSERT INTO threads VALUES(?,?,NULL)', (session, cwd))
+
+    def test_codex_session_migrated_to_new_project_recalls_old_and_new_memory(self):
+        old = self.home / 'projects/old'
+        new = self.home / 'projects/new'
+        old.mkdir(parents=True)
+        new.mkdir()
+        rollout = self.home / '.codex/sessions/2026/12/29' / (
+            f'rollout-2026-12-29T00-00-00-{SID}.jsonl')
+        rollout.parent.mkdir(parents=True)
+
+        def message(ordinal, text):
+            return json.dumps(dict(
+                timestamp=f'2026-12-29T00:00:{ordinal:02d}Z', ordinal=ordinal,
+                type='event_msg',
+                payload=dict(type='item_completed', item=dict(
+                    type='UserMessage', content=[dict(type='text', text=text)])),
+            ), ensure_ascii=False) + '\n'
+
+        rollout.write_text(json.dumps(dict(
+            timestamp='2026-12-29T00:00:00Z', ordinal=0, type='session_meta',
+            payload=dict(cwd=str(old), id=SID)), ensure_ascii=False) + '\n'
+            + message(1, '迁移前记忆 ALPHAOLD'))
+        self._codex_state(SID, str(new))
+        self.request(project=old)
+        self.assertEqual(recall.recall(str(old), 'ALPHAOLD')['returned_count'], 1)
+
+        with rollout.open('a') as handle:
+            handle.write(message(2, '迁移后新增 BETAONLY'))
+        found = recall.recall(str(new), 'ALPHAOLD')
+        self.assertEqual(found['returned_count'], 1)
+        self.assertEqual(recall.recall(str(new), 'BETAONLY')['returned_count'], 1)
+        address = found['messages'][0]['address']
+        self.assertEqual(recall.read_message(str(new), address, 0)['body'], '迁移前记忆 ALPHAOLD')
 
 
 if __name__ == '__main__':

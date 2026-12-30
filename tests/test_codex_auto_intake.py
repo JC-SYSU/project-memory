@@ -1,29 +1,17 @@
-"""Exercise the two installed Codex hook entry points against disposable projects."""
-from contextlib import closing
+"""Exercise the shared Codex rollout admission filter."""
+
 import json
-from pathlib import Path
-import sqlite3
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-import codex_precompact_hook_runner as compact
-import codex_sessionend_hook_runner as end
+from memory_palace.codex_auto_intake import excluded_from_auto_intake  # noqa: E402
 
 
-EVENTS = (
-    (compact, {"hook_event_name": "PreCompact", "trigger": "auto", "turn_id": "t", "model": "m"}),
-    (end, {"hook_event_name": "SessionEnd", "reason": "other"}),
-)
-
-
-def event(project, fields, meta, *, compressed=False):
-    transcript = project / ("test.jsonl.zst" if compressed else "test.jsonl")
-    header = {"type": "session_meta", "payload": {"id": "s", "cwd": str(project), **meta}}
-    message = {"type": "event_msg", "payload": {"source": "exec", "message": "subagent"}}
-    data = ("\n" + json.dumps(header) + "\n" + json.dumps(message) + "\n").encode()
+def _write_rollout(path: Path, records: list[dict], *, compressed: bool = False) -> None:
+    data = "".join(json.dumps(record) + "\n" for record in records).encode()
     if compressed:
         try:
             from compression import zstd
@@ -31,52 +19,67 @@ def event(project, fields, meta, *, compressed=False):
         except ImportError:
             import zstandard
             data = zstandard.ZstdCompressor().compress(data)
-    transcript.write_bytes(data)
-    return dict(fields, cwd=str(project), transcript_path=str(transcript), session_id="s")
+    path.write_bytes(data)
 
 
-class AdmissionTests(unittest.TestCase):
-    def test_explicit_exclusions_have_no_side_effects(self):
-        for hook, fields in EVENTS:
-            for meta in ({"source": "exec", "thread_source": "user"}, {"thread_source": "subagent"},
-                         {"source": "subagent"}, {"source": {"subagent": {"other": "guardian"}}},
-                         {"source": {"subagent": {"thread_spawn": {}}}}):
-                with self.subTest(event=fields, meta=meta), tempfile.TemporaryDirectory() as d:
-                    p = Path(d)
-                    payload = event(p, fields, meta, compressed=isinstance(meta.get("source"), dict))
-                    with patch.object(hook, "_wake_drainer") as wake:
-                        self.assertEqual(hook.process_payload(payload), "ignored")
-                        wake.assert_not_called()
-                    self.assertFalse((p / ".memory-palace").exists())
+def _meta(meta: dict) -> dict:
+    return {"type": "session_meta", "payload": {"id": "s", "cwd": "/tmp", **meta}}
 
-    def test_later_exclusion_leaves_an_existing_job_and_capture_untouched(self):
-        for hook, fields in EVENTS:
-            with self.subTest(event=fields), tempfile.TemporaryDirectory() as d:
-                p = Path(d)
-                with patch.object(hook, "_wake_drainer") as wake:
-                    self.assertEqual(hook.process_payload(event(p, fields, {})), "accepted")
-                    palace = p / ".memory-palace"
-                    capture, = (palace / "captures").iterdir()
-                    frozen = capture.read_bytes()
-                    with closing(sqlite3.connect(palace / "memory-palace.sqlite3")) as db:
-                        old = db.execute("SELECT * FROM extraction_jobs").fetchall()
-                        self.assertEqual(hook.process_payload(event(p, fields, {"source": "exec"})), "ignored")
-                        self.assertEqual(db.execute("SELECT * FROM extraction_jobs").fetchall(), old)
-                    self.assertEqual(list((palace / "captures").iterdir()), [capture])
-                    self.assertEqual(capture.read_bytes(), frozen)
-                    wake.assert_called_once()
 
-    def test_normal_and_unknown_sources_still_enqueue_idempotently(self):
-        for hook, fields in EVENTS:
-            for meta in ({"source": "vscode"}, {"source": "cli"}, {"source": "future"}, {}):
-                with self.subTest(event=fields, meta=meta), tempfile.TemporaryDirectory() as d:
-                    p = Path(d)
-                    payload = event(p, fields, meta)
-                    with patch.object(hook, "_wake_drainer"):
-                        self.assertEqual(hook.process_payload(payload), "accepted")
-                        self.assertEqual(hook.process_payload(payload), "duplicate")
-                    with closing(sqlite3.connect(p / ".memory-palace/memory-palace.sqlite3")) as db:
-                        self.assertEqual(db.execute("SELECT count(*) FROM extraction_jobs").fetchone(), (1,))
+class AutoIntakeExclusionTests(unittest.TestCase):
+    def test_explicit_exclusions_are_filtered(self):
+        cases = (
+            ({"source": "exec", "thread_source": "user"}, False),
+            ({"thread_source": "subagent"}, False),
+            ({"source": "subagent"}, False),
+            ({"source": {"subagent": {"other": "guardian"}}}, True),
+            ({"source": {"subagent": {"thread_spawn": {}}}}, True),
+        )
+        for meta, compressed in cases:
+            with self.subTest(meta=meta, compressed=compressed), \
+                    tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / ("test.jsonl.zst" if compressed else "test.jsonl")
+                _write_rollout(path, [
+                    _meta(meta),
+                    {"type": "event_msg", "payload": {"source": "exec", "message": "subagent"}},
+                ], compressed=compressed)
+                self.assertTrue(excluded_from_auto_intake(str(path)))
+
+    def test_normal_and_unknown_sources_are_admitted(self):
+        for meta in (
+            {"source": "vscode"},
+            {"source": "cli"},
+            {"source": "future"},
+            {},
+            {"source": {"other": "x"}},
+        ):
+            with self.subTest(meta=meta), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "test.jsonl"
+                _write_rollout(path, [_meta(meta)])
+                self.assertFalse(excluded_from_auto_intake(str(path)))
+
+    def test_payload_source_in_dialogue_is_not_used(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test.jsonl"
+            _write_rollout(path, [
+                _meta({}),
+                {"type": "event_msg", "payload": {"source": "exec", "message": "subagent"}},
+            ])
+            self.assertFalse(excluded_from_auto_intake(str(path)))
+
+    def test_headerless_legacy_rollout_is_admitted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "legacy.jsonl"
+            _write_rollout(path, [
+                {"type": "event_msg", "payload": {"source": "exec", "message": "subagent"}},
+            ])
+            self.assertFalse(excluded_from_auto_intake(str(path)))
+
+    def test_invalid_json_is_admitted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "bad.jsonl"
+            path.write_text("{not json\n", encoding="utf-8")
+            self.assertFalse(excluded_from_auto_intake(str(path)))
 
 
 if __name__ == "__main__":

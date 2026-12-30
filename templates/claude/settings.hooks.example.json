@@ -1,0 +1,28 @@
+{
+  "description": "Project Memory Claude Code hooks (example; merge into ~/.claude/settings.json). Placeholders: <HOME> = user home directory. SessionStart injects one recall reminder per new session; PreToolUse (optional) routes raw session reads to memory_read_session.",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<HOME>/.claude/hooks/palace-session-reminder.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash|Read|Grep|Glob",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<HOME>/.claude/hooks/route-session-read.sh",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

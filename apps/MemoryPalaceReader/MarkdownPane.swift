@@ -1,6 +1,40 @@
 import SwiftUI
 import WebKit
 
+enum BubbleExport {
+    static func save(_ markdown:String, in folder:URL = .downloadsDirectory) throws -> URL {
+        let format=Date.ISO8601FormatStyle(timeSeparator:.omitted,timeZone:.current)
+        let stamp=Date.now.formatted(format.year().month().day().time(includingFractionalSeconds:false))
+        let file=folder.appendingPathComponent("淘记记-\(stamp)-\(UUID().uuidString.prefix(8)).md")
+        try Data(markdown.utf8).write(to:file,options:.withoutOverwriting)
+        return file
+    }
+}
+
+struct MessageOrigin {
+    static let preference="reader.includeCitation"
+    let client:String, sessionID:String, project:String
+
+    func clipboard(_ body:String, mine:Bool, includeCitation:Bool)->String {
+        guard includeCitation else{return body}
+        func cell(_ value:String)->String {
+            // Keep paths literal even when they contain table separators or inline Markdown.
+            let special=CharacterSet(charactersIn:"&\\|\r\n`*[]<>~")
+            return value.unicodeScalars.map{special.contains($0) ? "&#\($0.value);" : String($0)}.joined()
+        }
+        return """
+        | 来源 | 以下内容粘贴自会话消息 |
+        | --- | --- |
+        | 角色 | \(mine ? "user":"assistant") |
+        | 客户端 | \(cell(client)) |
+        | 会话 ID | \(cell(sessionID)) |
+        | 项目路径 | \(cell(project)) |
+
+
+        """ + body
+    }
+}
+
 struct MarkdownEntry:Encodable {
     var body:String, label="", mine=false, source=false
 }
@@ -20,14 +54,17 @@ struct MarkdownPane:NSViewRepresentable {
     @Environment(\.readerTheme) private var theme
     @Environment(\.readerDestination) private var destination
     let key:String, mode:String
+    private let origin:MessageOrigin?
     var onHeight:((CGFloat)->Void)?=nil
     let entries:()->[MarkdownEntry]
     private let anchor:Int?
     private let transcript:TranscriptPages?
-    init(key:String,mode:String,onHeight:((CGFloat)->Void)?=nil,entries:@escaping ()->[MarkdownEntry]){
+    init(key:String,mode:String,origin:MessageOrigin?=nil,onHeight:((CGFloat)->Void)?=nil,entries:@escaping ()->[MarkdownEntry]){
+        self.origin=origin
         self.key=key;self.mode=mode;self.onHeight=onHeight;self.entries=entries;transcript=nil;anchor=nil
     }
-    init(key:String,anchor:Int?=nil,transcript:TranscriptPages){
+    init(key:String,anchor:Int?=nil,origin:MessageOrigin?=nil,transcript:TranscriptPages){
+        self.origin=origin
         self.anchor=anchor
         self.key=key;mode="chat";self.transcript=transcript;entries={[]}
     }
@@ -40,13 +77,24 @@ struct MarkdownPane:NSViewRepresentable {
     private static let css=ReaderTheme.css+asset("reader","css")
     final class Coordinator:NSObject,WKNavigationDelegate,WKScriptMessageHandler,WKScriptMessageHandlerWithReply{
         var transcript:TranscriptPages?
+        var origin:MessageOrigin?
         func userContentController(_ controller:WKUserContentController,didReceive message:WKScriptMessage,
                                    replyHandler:@escaping (Any?,String?)->Void){
             guard message.frameInfo.isMainFrame,let request=message.body as? [String:Any],
                   request["revision"] as? Int==revision else{replyHandler(nil,"stale page");return}
-            if message.name=="copyBubble"{
+            if message.name=="copyBubble" || message.name=="exportBubble"{
                 guard let body=request["body"] as? String else{replyHandler(nil,"missing Markdown");return}
-                replyHandler(copyValue(body),nil)
+                if message.name=="copyBubble"{
+                    guard let mine=request["mine"] as? Bool else{replyHandler(nil,"missing role");return}
+                    let cite=UserDefaults.standard.bool(forKey:MessageOrigin.preference)
+                    let value=origin?.clipboard(body,mine:mine,includeCitation:cite) ?? body
+                    replyHandler(copyValue(value),nil)
+                    return
+                }
+                Task { @MainActor in
+                    let file=await Task.detached(priority:.userInitiated){try? BubbleExport.save(body)}.value
+                    replyHandler(file?.lastPathComponent,nil)
+                }
                 return
             }
             guard let pages=transcript else{replyHandler(nil,"stale page");return}
@@ -98,6 +146,7 @@ struct MarkdownPane:NSViewRepresentable {
         }
         if mode=="chat" || mode=="excerpt"{
             config.userContentController.addScriptMessageHandler(context.coordinator,contentWorld:.page,name:"copyBubble")
+            config.userContentController.addScriptMessageHandler(context.coordinator,contentWorld:.page,name:"exportBubble")
         }
         if mode=="note"{config.userContentController.add(context.coordinator,name:"noteHeight")}
         config.websiteDataStore = .nonPersistent()
@@ -120,6 +169,7 @@ struct MarkdownPane:NSViewRepresentable {
         context.coordinator.revision+=1
         context.coordinator.loaded=key
         context.coordinator.transcript=transcript
+        context.coordinator.origin=origin
         let initial=transcript.flatMap{p in p.page(before:anchor.map{min(p.count,$0+13)} ?? p.count)}
         let json=String(decoding:(try? JSONEncoder().encode(initial?.rows ?? entries())) ?? Data("[]".utf8),as:UTF8.self)
             .replacingOccurrences(of:"&",with:"&amp;").replacingOccurrences(of:"<",with:"&lt;")

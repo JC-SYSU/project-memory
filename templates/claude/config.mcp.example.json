@@ -1,0 +1,11 @@
+{
+  "description": "Project Memory MCP server for Claude Code (example; merge into ~/.claude.json mcpServers). Placeholders: <HOME> = user home directory. The wrapper switches to $CLAUDE_PROJECT_DIR before starting memory_palace.recall_mcp_server.",
+  "mcpServers": {
+    "memory-palace-recall": {
+      "type": "stdio",
+      "command": "<HOME>/.local/bin/cc-memory-palace-recall",
+      "args": [],
+      "env": {}
+    }
+  }
+}

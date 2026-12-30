@@ -1,10 +1,8 @@
-pub mod platform;
 pub mod snapshot_backend;
 mod session_index;
 mod snapshot;
 mod discover;
 mod locate;
-mod memory;
 mod parse;
 mod scan;
 

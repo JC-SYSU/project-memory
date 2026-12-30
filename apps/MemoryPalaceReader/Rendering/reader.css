@@ -5,17 +5,24 @@ p,ol,ul,blockquote,pre,table{margin:.6em 0}ol,ul{padding-left:1.65em}li>p{margin
 @keyframes transcript-in{from{opacity:.45}to{opacity:1}}
 .bubble{position:relative}
 /* Reserve room even when hidden so revealing the control never shifts or covers text. */
-.bubble .md{padding-right:38px}
-.bubble-copy{
-  position:absolute;top:6px;right:6px;width:26px;height:26px;
+.bubble .md{padding-bottom:6px}
+.message-content{padding-right:23px;min-height:23px}
+.message-content>:first-child{margin-top:0}
+.message-content>:last-child{margin-bottom:0}
+.copy-rail{position:absolute;inset:6px 6px 38px auto;width:26px;pointer-events:none}
+.copy-rail button{position:sticky;top:6px;opacity:0}
+.bubble:hover .copy-rail button,.copy-rail button:focus-visible{opacity:1;pointer-events:auto}
+.bubble-actions{display:flex;gap:2px;margin:6px -6px 0}
+.mine .bubble-actions{justify-content:flex-end}
+.entry button{
+  width:26px;height:26px;
   display:grid;place-items:center;padding:0;border:1px solid transparent;
   border-radius:9px;corner-shape:squircle;background:transparent;color:var(--faint);
-  opacity:0;pointer-events:none;cursor:pointer
+  cursor:pointer
 }
-.bubble-copy svg{width:15px;height:15px}
-.entry:hover .bubble-copy,.bubble-copy:focus-visible{opacity:1;pointer-events:auto}
-.bubble-copy:is(:hover,:focus-visible){background:var(--paper);border-color:var(--rule);color:var(--accent)}
-.bubble-copy:active{background:var(--accent);color:var(--paper)}
+.entry button svg{width:15px;height:15px}
+.entry button:is(:hover,:focus-visible){background:var(--paper);border-color:var(--rule);color:var(--accent)}
+.entry button:active{background:var(--accent);color:var(--paper)}
 @media (prefers-reduced-motion:no-preference){
   /* Start when the first batch is present, not when the empty document opens. */
   .chat main:has(>.entry){animation:transcript-in .22s ease-out}

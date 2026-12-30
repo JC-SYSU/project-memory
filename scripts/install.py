@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Install a versioned per-user release. Without --apply this only inspects the plan."""
+"""Install a versioned per-user release. Without --apply this only inspects the plan.
+
+macOS/Linux only.  The Python package is installed into a private venv inside
+~/.memory-palace-runtime/releases/<id>; client links, hook registrations and
+MCP servers point at stable per-user paths that follow the release link.
+"""
 
 from __future__ import annotations
 
@@ -13,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import uuid
 
 sys.dont_write_bytecode = True
@@ -20,45 +26,47 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from palace_layout import (
     APP,
     CC_BUILDER,
+    CC_WRAPPER,
     CX_HOOK,
-    ENV_NAMES as ENV_NAMES,
+    HOOKS_SOURCE,
     MOD,
+    MOD_SOURCE,
+    SNAPSHOT_BACKEND,
     SOURCE,
     detect,
     exe,
     links,
     load,
     python_at,
+    render_reminder_hook,
+    render_wrapper,
     root,
 )
 from palace_config import atomic, commit, dump, plan_configs, rollback, validate_links
 from palace_access import check_runtime
 
 
-def standard_location(home, has_codex=None):
-    return root(home)
-
-
 def payload(options):
     patterns = [
-        "requirements.txt",
+        "pyproject.toml",
         "LICENSE",
         "src/*.py",
         "src/memory_palace/*.py",
-        "src/prompts/*.txt",
+        "src/memory_palace/*.swift",
         "scripts/*.py",
-        "tools/migrate_ordinal_cursors.py",
         "native/transcript/Cargo.*",
         "native/transcript/src/**/*.rs",
         "skills/continue-session/SKILL.md",
         "skills/continue-session/agents/*.yaml",
+        "templates/codex/*",
+        "templates/claude/*",
         "docs/*.md",
         "INSTALL*.md",
         "README*.md",
     ]
     if "claude" in options["clients"]:
-        mod = "cc-integration/" + MOD + "/"
-        patterns += ["cc-integration/*.py"] + [
+        mod = MOD_SOURCE + "/"
+        patterns += ["integrations/claude-code/hooks/*.sh"] + [
             mod + p
             for p in (
                 ".claude-plugin/plugin.json",
@@ -76,12 +84,11 @@ def payload(options):
             for p in (
                 "*.swift",
                 "Handoff.c",
-                "Engine.h",
                 "Info.plist",
                 "build.sh",
-                "NativeTranscript/*.swift",
-                "NativeTranscript/Native.h",
+                "signing-certificate.pem",
                 "Rendering/*",
+                "ClientIcons/*",
                 "AppIcons/MemoryPalace.icon/**/*",
             )
         ]
@@ -131,7 +138,6 @@ def checked(args, *, env=None, cwd=None, timeout=1200):
                     "TimeoutError",
                     "ReadTimeout",
                     "No matching distribution",
-                    "WinError 206",
                     "OSError",
                 )
                 if name.encode() in result.stderr
@@ -139,8 +145,59 @@ def checked(args, *, env=None, cwd=None, timeout=1200):
             "",
         )
         raise ValueError(
-            f"{step} 失败 (exit {result.returncode}) {reason}。请按 INSTALL.zh-CN.md 的依赖与构建排查步骤操作。"
+            f"{step} 失败 (exit {result.returncode}) {reason}。请按 INSTALL.md 的依赖与构建排查步骤操作。"
         )
+
+
+def purelib(py):
+    return subprocess.check_output(
+        [
+            py,
+            "-I",
+            "-X",
+            "utf8",
+            "-c",
+            "import sysconfig;print(sysconfig.get_path('purelib'))",
+        ],
+        timeout=15,
+        encoding="utf-8",
+    ).strip()
+
+
+def activate_python(release):
+    # Only the installer needs tomlkit. Resolve it from the managed venv,
+    # without installing anything into the interpreter running the agent.
+    sys.path.insert(0, purelib(python_at(release)))
+
+
+def installer_dependencies(release):
+    data = tomllib.loads((release / "pyproject.toml").read_text(encoding="utf-8"))
+    deps = [str(item) for item in data.get("project", {}).get("dependencies", [])]
+    if not deps:
+        raise ValueError("pyproject.toml 未声明依赖，无法创建独立环境")
+    # tomlkit is installer-only: used to merge [mcp_servers.*] without
+    # rewriting the user's TOML formatting and comments.
+    deps.append("tomlkit>=0.13,<1")
+    return deps
+
+
+def render_aux(release, options):
+    """Generate files derived from the release sources (no source edits)."""
+    bindir = release / "bin"
+    bindir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if "claude" not in options["clients"]:
+        return
+    wrapper = bindir / CC_WRAPPER
+    wrapper.write_text(render_wrapper(), encoding="utf-8")
+    wrapper.chmod(0o755)
+    source = release / HOOKS_SOURCE / "palace-session-reminder.sh"
+    generated = release / "generated"
+    generated.mkdir(mode=0o700, parents=True, exist_ok=True)
+    target = generated / "palace-session-reminder.sh"
+    target.write_text(
+        render_reminder_hook(source.read_text(encoding="utf-8")), encoding="utf-8"
+    )
+    target.chmod(0o755)
 
 
 def build(release, options, files):
@@ -151,6 +208,9 @@ def build(release, options, files):
         shutil.copyfile(SOURCE / rel, dst)
         if hashlib.sha256(dst.read_bytes()).hexdigest() != expected:
             raise ValueError(f"复制时源文件变化 {rel}")
+        if rel.suffix == ".sh":
+            dst.chmod(0o755)
+    render_aux(release, options)
     print("准备独立 Python 环境和依赖…", flush=True)
     # Isolated mode ignores PYTHONUTF8. Keep redirected output and paths in UTF-8.
     checked([sys.executable, "-I", "-X", "utf8", "-m", "venv", release / "venv"])
@@ -167,22 +227,24 @@ def build(release, options, files):
             "--no-input",
             "--quiet",
             "--disable-pip-version-check",
-            "-r",
-            release / "requirements.txt",
+            *installer_dependencies(release),
         ]
     )
     checked([py, "-I", "-X", "utf8", "-m", "pip", "check"])
+    # Make `python -m memory_palace.*` resolve to the release source tree.
+    (Path(purelib(py)) / "memory_palace_release.pth").write_text(
+        str(release / "src") + "\n", encoding="utf-8"
+    )
     print("构建锁定依赖的 Rust 后端和压缩组件…", flush=True)
-    (release / "bin").mkdir()
     with tempfile.TemporaryDirectory(prefix="compile-", dir=release.parent) as temp:
         for module, binaries in [
             (
                 "native/transcript",
-                ["snapshot-backend"]
+                [SNAPSHOT_BACKEND]
                 + ([CX_HOOK] if "codex" in options["clients"] else []),
             ),
             (
-                "cc-integration/" + MOD + "/native",
+                MOD_SOURCE + "/native",
                 [CC_BUILDER] if "claude" in options["clients"] else [],
             ),
         ]:
@@ -194,11 +256,14 @@ def build(release, options, files):
             checked(cmd, cwd=release / module)
             for name in binaries:
                 dest = exe(release, name)
-                shutil.copy2(Path(temp) / "release" / dest.name, dest)
+                shutil.copy2(Path(temp) / "release" / name, dest)
         if options["app"]:
-            print("本机编译淘记记，使用本地签名。", flush=True)
+            print("本机编译记忆宫殿，使用本地签名。", flush=True)
             env = dict(os.environ, BUILD_DIR=str(Path(temp) / "reader"))
-            checked(["sh", release / "apps/MemoryPalaceReader/build.sh"], env=env)
+            checked(
+                ["sh", release / "apps/MemoryPalaceReader/build.sh", "--build-only"],
+                env=env,
+            )
             shutil.copytree(Path(temp) / "reader" / APP, release / APP)
             checked(["codesign", "--verify", "--deep", "--strict", release / APP])
     activate_python(release)
@@ -208,31 +273,11 @@ def build(release, options, files):
     atomic(release / "ready.json", dump({str(k): v for k, v in files.items()}))
 
 
-def activate_python(release):
-    # Only the installer needs tomlkit. Resolve it from the managed venv,
-    # without installing anything into the interpreter running the agent.
-    py = python_at(release)
-    packages = subprocess.check_output(
-        [
-            py,
-            "-I",
-            "-X",
-            "utf8",
-            "-c",
-            "import sysconfig;print(sysconfig.get_path('purelib'))",
-        ],
-        timeout=15,
-        encoding="utf-8",
-    ).strip()
-    sys.path.insert(0, packages)
-
-
 def check_root(base):
     for path in (
         base,
         base / "releases",
         base / "backups",
-        base / "data",
         base / "installed.json",
     ):
         if path.is_symlink() or (
@@ -240,7 +285,7 @@ def check_root(base):
             and path.resolve() != path.parent.resolve() / path.name
         ):
             raise ValueError(f"运行目录不能是外部链接 {path}")
-        if path.exists() and os.name != "nt":
+        if path.exists():
             st = path.stat()
             if st.st_uid != os.getuid() or st.st_mode & 0o077:
                 raise ValueError(
@@ -316,6 +361,8 @@ def main():
     args = p.parse_args()
     if args.defer_claude_receipt and not args.check:
         p.error("--defer-claude-receipt 只能与 --check 一起使用")
+    if os.name == "nt":
+        raise ValueError("本安装器暂不支持 Windows，详见 INSTALL.md")
     if sys.version_info < (3, 11):
         raise ValueError("请安装 Python 3.11 或更新版本并使用该解释器重试")
     home = Path.home().resolve()
@@ -342,9 +389,8 @@ def main():
                 raise ValueError(f"{var} 指向非标准用户目录，请核对环境")
 
     if args.check_access:
-        if os.name != "nt" or not previous:
-            raise ValueError("--check-access 用于已安装的 Windows 运行目录")
-        check_runtime(home, previous["options"])
+        options = previous["options"] if previous else selected(args, previous)
+        check_runtime(home, options)
         return 0
 
     if args.rollback or args.check or args.activate_codex:
@@ -375,10 +421,7 @@ def main():
             check_runtime(home, options, prepare=True, installed_release=release)
             smoke(release, options)
             require_trust(home, options)
-            changes = plan_configs(home, options, activate=True, render=True)
-            if any(path != home / ".codex/config.toml" for path in changes):
-                raise ValueError("信任核对期间配置已变化，请重新检查")
-            commit(home, options, release, changes, previous, activated=True)
+            commit(home, options, release, {}, previous, activated=True)
         print("请完整退出并重开 Codex，然后按 --check 指引验证 /compact")
         return 0
 
@@ -404,7 +447,7 @@ def main():
     print(
         "安装对象", ", ".join(clients), "  独立目录", base, "\n源目录保持不变", SOURCE
     )
-    print("淘记记", "本地构建" if options["app"] else "跳过。不会下载或构建 GUI")
+    print("记忆宫殿", "本地构建" if options["app"] else "跳过。不会下载或构建 GUI")
     for key, value in desired.items():
         print("软链", key, "→", value)
     validate_links(home, desired, old)
@@ -418,16 +461,10 @@ def main():
         "Cargo",
         shutil.which("cargo") or "缺失",
     )
-    if os.name == "nt":
-        print(
-            "Windows 需 Rust MSVC 工具链与 Visual Studio Build Tools 的「使用 C++ 的桌面开发」和 Windows SDK。"
-        )
     if not args.apply:
         if previous:
             check_runtime(home, options)
-        print(
-            "预览完成。使用同样选项加 --apply 安装。历史回填和真实模型测试需另行选择。"
-        )
+        print("预览完成。使用同样选项加 --apply 安装。")
         return 0
     if not shutil.which("cargo") and not (release / "ready.json").exists():
         raise ValueError(
@@ -435,17 +472,16 @@ def main():
         )
     if options["app"] and not shutil.which("xcrun"):
         raise ValueError(
-            "淘记记需要 macOS 15+ 和 Xcode。安装并首次打开 Xcode，完成引导后重试。"
+            "记忆宫殿需要 macOS 15+ 和 Xcode。安装并首次打开 Xcode，完成引导后重试。"
         )
     with install_lock(base):
         if previous != load(base / "installed.json"):
             raise ValueError("安装状态已变化，请重试")
-        (base / "data").mkdir(mode=0o700, exist_ok=True)
         # Test symlink permission before downloading dependencies or building.
         from palace_config import set_link
 
         test_link = base / (".probe-" + uuid.uuid4().hex)
-        set_link(test_link, base / "data", None)
+        set_link(test_link, base, None)
         test_link.unlink()
         check_runtime(home, options, prepare=True)
         if (
@@ -471,7 +507,7 @@ def main():
 
             smoke(release, options)
         changes = plan_configs(home, options, render=True)
-        if previous.get("activated"):
+        if previous and previous.get("activated"):
             from palace_check import require_trust
 
             require_trust(home, options)
@@ -484,8 +520,7 @@ def main():
 
 
 if __name__ == "__main__":
-    if os.name != "nt":
-        os.umask(0o077)
+    os.umask(0o077)
     sys.stdout.reconfigure(errors="backslashreplace")
     try:
         raise SystemExit(main())

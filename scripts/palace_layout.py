@@ -1,20 +1,29 @@
-"""Per-user layout and the registrations derived from it. Standard library only."""
+"""Per-user release layout and client registrations (POSIX only, stdlib only).
+
+The release store lives outside the client directories in
+~/.memory-palace-runtime/releases/<id>.  Client configuration points at stable
+paths under the home directory (the per-client ``memory-palace`` symlink, the
+installed hook binaries and the Claude Code wrapper), so an upgrade only
+switches links and never has to rewrite the registered command text.
+"""
 
 from __future__ import annotations
 
 import json
-from pathlib import Path, PureWindowsPath
+import re
 import shlex
 import shutil
 import sys
+from pathlib import Path
 
 SOURCE = Path(__file__).resolve().parents[1]
-ENV_NAMES = tuple(
-    "PROJECT_MEMORY_" + n for n in ("BASE_URL", "API_KEY", "MODEL", "REASONING_EFFORT")
-)
 MOD = "session-snapshot-compact"
+MOD_SOURCE = "integrations/claude-code/session-snapshot-compact"
+HOOKS_SOURCE = "integrations/claude-code/hooks"
 CX_HOOK = "codex-session-snapshot-compact-hook"
 CC_BUILDER = "claude-session-snapshot-compact"
+SNAPSHOT_BACKEND = "snapshot-backend"
+CC_WRAPPER = "cc-memory-palace-recall"
 APP = "记忆宫殿.app"
 MCP = {"codex": "memory_palace_recall", "claude": "memory-palace-recall"}
 
@@ -24,19 +33,11 @@ def root(home):
 
 
 def python_at(release):
-    return (
-        release
-        / "venv"
-        / (
-            "Scripts/python.exe"
-            if isinstance(release, PureWindowsPath)
-            else "bin/python"
-        )
-    )
+    return release / "venv" / "bin" / "python"
 
 
 def exe(path, name):
-    return path / "bin" / (name + (".exe" if isinstance(path, PureWindowsPath) else ""))
+    return path / "bin" / name
 
 
 def codex_binary():
@@ -54,6 +55,42 @@ def detect():
     return bool(codex_binary()), bool(shutil.which("claude"))
 
 
+def render_wrapper():
+    """Claude Code MCP wrapper: bind the server cwd to the project first.
+
+    It traverses the stable ``~/.claude/memory-palace`` link so the wrapper
+    text does not change between releases.
+    """
+    return (
+        "#!/bin/sh\n"
+        "set -eu\n"
+        'cd "${CLAUDE_PROJECT_DIR:-$PWD}" || exit 1\n'
+        "export MEMORY_RECALL_BRANCH=snapshot\n"
+        'export MEMORY_SNAPSHOT_BACKEND="${HOME}/.claude/memory-palace/bin/'
+        + SNAPSHOT_BACKEND
+        + '"\n'
+        'exec "${HOME}/.claude/memory-palace/venv/bin/python" -B -m '
+        "memory_palace.recall_mcp_server\n"
+    )
+
+
+def render_reminder_hook(source_text):
+    """Point the SessionStart reminder at the installed release's reminder text.
+
+    The source hook resolves ``recall_common.py`` with an absolute development
+    path; the installed copy resolves it through the per-user link instead.
+    """
+    replacement = (
+        'reminder="${HOME}/.claude/memory-palace/src/memory_palace/recall_common.py"'
+    )
+    rendered, count = re.subn(
+        r"^reminder=.*$", replacement, source_text, count=1, flags=re.MULTILINE
+    )
+    if count != 1:
+        raise ValueError("提醒 hook 源码缺少 reminder= 行，无法生成安装副本")
+    return rendered
+
+
 def links(home, release, options):
     items = {}
     for client in options["clients"]:
@@ -64,9 +101,20 @@ def links(home, release, options):
                 release / "skills/continue-session"
             )
         if client == "claude":
-            items[base / "skills" / MOD] = release / "cc-integration" / MOD
+            items[base / "skills" / MOD] = release / MOD_SOURCE
+            items[base / "hooks/palace-session-reminder.sh"] = (
+                release / "generated/palace-session-reminder.sh"
+            )
+            if options["route"]:
+                items[base / "hooks/route-session-read.sh"] = (
+                    release / HOOKS_SOURCE / "route-session-read.sh"
+                )
+            items[base / "hooks/bin" / CC_BUILDER] = exe(release, CC_BUILDER)
+            items[home / ".local/bin" / CC_WRAPPER] = exe(release, CC_WRAPPER)
+        if client == "codex":
+            items[base / "hooks/bin" / CX_HOOK] = exe(release, CX_HOOK)
     if options["app"]:
-        items[home / "Applications/淘记记.app"] = release / APP
+        items[home / "Applications" / APP] = release / APP
     # Some users symlink the two skill roots together.
     distinct = {}
     for link, target in items.items():
@@ -75,46 +123,15 @@ def links(home, release, options):
     return dict(distinct.values())
 
 
-def windows_codex_command(argv, *, legacy=False):
-    """Keep the reviewed PowerShell repair byte-for-byte for ordinary paths."""
-
-    def argument(value):
-        if not isinstance(value, PureWindowsPath):
-            return value  # fixed interpreter flags only
-        text = str(value)
-        if any(c in text for c in '\r\n"“”„‟'):
-            raise ValueError("Codex PowerShell 路径含不支持的字符")
-        if not legacy:
-            text = text.replace("`", "``").replace("$", "`$")
-        return f'"{text}"'
-
-    return ("" if legacy else "& ") + " ".join(map(argument, argv))
-
-
-def registration(home, client, options, *, legacy=False):
+def registration(home, client, options):
     # Client commands always traverse the managed link, even on upgrade.
     base = home / ("." + client) / "memory-palace"
-    windows = isinstance(base, PureWindowsPath)
     py = python_at(base)
     args = [py, "-X", "utf8", "-B"]
     hooks = {}
 
     def hook(event, argv, timeout, matcher=None, **extra):
-        if windows and client == "claude":
-            # PowerShell literal paths, including spaces, apostrophes and non-ASCII.
-            extra["shell"] = "powershell"
-            command = "& " + " ".join(
-                "'" + str(a).replace("'", "''") + "'" for a in argv
-            )
-        elif windows and client == "codex":
-            command = windows_codex_command(argv, legacy=legacy)
-        else:
-            command = shlex.join(
-                [
-                    a.as_posix() if isinstance(a, PureWindowsPath) else str(a)
-                    for a in argv
-                ]
-            )
+        command = shlex.join(str(a) for a in argv)
         group = {
             "hooks": [dict(type="command", command=command, timeout=timeout, **extra)]
         }
@@ -123,56 +140,49 @@ def registration(home, client, options, *, legacy=False):
         hooks[event] = [group]
 
     if client == "codex":
-        mcp = [base / "src/memory_palace_recall_mcp_server.py"]
-        hook(
-            "PreCompact",
-            args + [base / "src/codex_precompact_hook_runner.py"],
-            30,
-            "^(manual|auto)$",
-        )
-        hook("SessionEnd", args + [base / "src/codex_sessionend_hook_runner.py"], 3)
         hook(
             "UserPromptSubmit",
-            args + [base / "src/codex_recall_prompt_hook_runner.py"],
+            args + ["-m", "memory_palace.codex_recall_hook"],
             5,
         )
         hook(
             "SessionStart",
-            [exe(base, CX_HOOK)],
+            [home / ".codex/hooks/bin" / CX_HOOK],
             30,
             "^compact$",
             additionalContextLimit=0,
         )
+        server = dict(
+            command=str(py),
+            args=list(map(str, args[1:] + ["-m", "memory_palace.recall_mcp_server"])),
+            env={
+                "MEMORY_RECALL_BRANCH": "snapshot",
+                "MEMORY_SNAPSHOT_BACKEND": str(
+                    exe(home / ".codex/memory-palace", SNAPSHOT_BACKEND)
+                ),
+            },
+            startup_timeout_sec=10.0,
+            tool_timeout_sec=30.0,
+        )
     else:
-        cc = base / "cc-integration"
-        entry = cc / "cc_windows_entry.py"
-        mcp = [entry, "mcp"]
-        for event in ("PreCompact", "SessionEnd"):
-            hook(event, args + [cc / "cc_capture_hook_runner.py"], 30, "")
-        hook("SessionStart", args + [entry, "reminder"], 5)
+        hook(
+            "SessionStart",
+            [home / ".claude/hooks/palace-session-reminder.sh"],
+            5,
+        )
         if options["route"]:
             hook(
                 "PreToolUse",
-                args + [cc / "route_session_read.py"],
+                [home / ".claude/hooks/route-session-read.sh"],
                 5,
-                "Bash|Read|Grep|Glob|PowerShell",
+                "Bash|Read|Grep|Glob",
             )
-    server = dict(
-        command=str(py),
-        args=list(map(str, args[1:] + mcp)),
-        env={
-            "MEMORY_RECALL_BRANCH": "snapshot",
-            "MEMORY_SNAPSHOT_BACKEND": str(exe(base, "snapshot-backend")),
-        },
-    )
-    if client == "codex":
-        server.update(
-            env_vars=[*ENV_NAMES, "PROJECT_MEMORY_HEALTH_ROOTS"],
-            startup_timeout_sec=30.0,
-            tool_timeout_sec=150.0,
+        server = dict(
+            type="stdio",
+            command=str(home / ".local/bin" / CC_WRAPPER),
+            args=[],
+            env={},
         )
-    else:
-        server.update(type="stdio")
     return hooks, server
 
 

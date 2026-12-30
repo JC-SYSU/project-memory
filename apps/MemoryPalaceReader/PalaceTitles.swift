@@ -1,5 +1,4 @@
 import Foundation
-import Security
 import SQLite3
 
 struct TitleKey:Hashable {let path,id,client:String}
@@ -39,23 +38,17 @@ struct TitleAPI {
     static func configured()throws->Self{
         let keys=["PROJECT_MEMORY_BASE_URL","PROJECT_MEMORY_MODEL","PROJECT_MEMORY_API_KEY","PROJECT_MEMORY_REASONING_EFFORT"]
         var values=keys.map{ProcessInfo.processInfo.environment[$0] ?? ""}
-        let marker = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".memory-palace-runtime/data/keyring-enabled")
-        if FileManager.default.fileExists(atPath: marker.path) {
-            // Same generic-password item as the interactive Python setup.
-            let query: [CFString: Any] = [
-                kSecClass: kSecClassGenericPassword,
-                kSecAttrService: "project-memory/extractor",
-                kSecAttrAccount: "default",
-                kSecReturnData: true,
-                kSecMatchLimit: kSecMatchLimitOne
-            ]
-            var result: CFTypeRef?
-            guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
-                  let bytes = result as? Data,
-                  let fields = try? JSONDecoder().decode([String:String].self, from: bytes)
-            else { throw TitleFailure("请解锁钥匙串，并允许淘记记读取抽取配置") }
-            values = keys.map { fields[$0] ?? "" }
+        if values.prefix(3).contains(""){
+            // Finder launches do not inherit the shell environment used by the extractor.
+            // Read only its four effective settings; never log or persist the credential.
+            let p=Process(),pipe=Pipe()
+            p.executableURL=URL(fileURLWithPath:"/bin/zsh")
+            p.arguments=["-c","builtin printf '%s\\0' \"$PROJECT_MEMORY_BASE_URL\" \"$PROJECT_MEMORY_MODEL\" \"$PROJECT_MEMORY_API_KEY\" \"$PROJECT_MEMORY_REASONING_EFFORT\""]
+            p.standardOutput=pipe;p.standardError=FileHandle.nullDevice
+            try p.run();let data=pipe.fileHandleForReading.readDataToEndOfFile();p.waitUntilExit()
+            let parts=data.split(separator:0,omittingEmptySubsequences:false)
+            guard p.terminationStatus==0,parts.count==5 else{throw TitleFailure("缺少记忆抽取 API 配置")}
+            values=parts.prefix(4).map{String(decoding:$0,as:UTF8.self)}
         }
         guard !values.prefix(3).contains(""),let base=URL(string:values[0]),base.scheme=="https" || (base.scheme=="http" && ["localhost","127.0.0.1","::1"].contains(base.host)) else{throw TitleFailure("缺少有效的记忆抽取 API 配置")}
         return Self(endpoint:base.appendingPathComponent("chat/completions"),model:values[1],key:values[2],effort:values[3].isEmpty ? "high":values[3])
@@ -92,7 +85,7 @@ private final class NoTitleRedirect:NSObject,URLSessionTaskDelegate {
 
 private actor TitleWorker {
     let home=ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory()
-    var file:String{home+"/.memory-palace-runtime/data/reader/snapshot-v1.sqlite"}
+    var file:String{home+"/Library/Caches/local.memorypalace.reader/snapshot-v1.sqlite"}
     func entries()throws->([TitleKey:String],[TitleJob]){
         let db=try TitleDB(file)
         var labels:[TitleKey:String]=[:],pending:[TitleJob]=[]

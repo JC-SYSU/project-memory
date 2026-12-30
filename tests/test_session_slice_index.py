@@ -1,5 +1,4 @@
 import asyncio
-from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -13,8 +12,8 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from memory_palace import session_slice_index as index
+from memory_palace.recall_mcp_server import _build_server
 from memory_palace.session_browser import SessionInfo
-from memory_palace_recall_mcp_server import _build_server
 
 
 class SessionSliceIndexTests(unittest.TestCase):
@@ -63,7 +62,7 @@ class SessionSliceIndexTests(unittest.TestCase):
         for value in ("甲", "乙", "丙"):
             self.append(value * 5500 + " unique" + value)
         self.assertEqual(index.refresh(str(self.project))["updated_messages"], 3)
-        with closing(index._reader(str(self.project))) as db:
+        with index._reader(str(self.project)) as db:
             rows = db.execute("SELECT slice,body FROM docs ORDER BY ord").fetchall()
         self.assertEqual([number for number, _ in rows], [0, 0, 1])
         self.assertTrue(all(index.estimate_tokens(body) <= index.MESSAGE_CAP for _, body in rows))
@@ -86,7 +85,7 @@ class SessionSliceIndexTests(unittest.TestCase):
         self.assertEqual(index.search(str(self.project), "stableword"), [])
         with patch.object(index, "_collect", return_value={}):
             self.assertEqual(index.refresh(str(self.project))["removed_sessions"], 1)
-        with closing(index._reader(str(self.project))) as db:
+        with index._reader(str(self.project)) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM docs").fetchone()[0], 0)
 
     def test_explicit_exec_source_is_not_indexed(self):
@@ -134,7 +133,7 @@ class SessionSliceIndexTests(unittest.TestCase):
         self.source = self.source.rename(session_dir / (self.sid + ".jsonl"))
         self.info.files = [str(self.source)]
         self.append("独立进程会话 handoffword 可读取")
-        env = {**os.environ, "HOME": str(self.home), "USERPROFILE": str(self.home),
+        env = {**os.environ, "HOME": str(self.home),
                "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
         output = subprocess.check_output(
             [sys.executable, "-m", "memory_palace.session_slice_index", str(self.project)],

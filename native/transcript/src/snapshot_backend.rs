@@ -1,9 +1,11 @@
 //! Shared, headless snapshot maintenance. SQLite serializes all writers,
 //! including the reader's existing incremental discovery transactions.
+//! Inputs are session transcripts only (Codex/Claude Code JSONL); it never
+//! reads the retired `.memory-palace/memory-palace.sqlite3` or captures.
 use crate::{discover, snapshot};
 use rusqlite::{params, TransactionBehavior};
 use serde_json::{json, Value};
-use std::path::Path;
+use std::{fs, os::unix::fs::DirBuilderExt, path::Path};
 
 type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -13,8 +15,11 @@ pub fn refresh(home: &Path, project: &str, cancel: &impl Fn() -> bool) -> R<Valu
     if !Path::new(project).is_absolute() || project.contains('\0') {
         return Err("invalid_project".into());
     }
-    let dir = crate::platform::archive(home);
-    crate::platform::mkdir(&dir)?;
+    let dir = home.join("Library/Caches/local.memorypalace.reader");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
     let mut c = snapshot::open(&dir)?;
     let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let generation = tx
@@ -33,7 +38,7 @@ pub fn refresh(home: &Path, project: &str, cancel: &impl Fn() -> bool) -> R<Valu
         .collect::<rusqlite::Result<_>>()?;
     let mut observed = std::collections::HashSet::new();
     for ((p, id, client), segments) in groups {
-        if !crate::platform::same_project(&p, project) {
+        if p != project {
             continue;
         }
         if cancel() {
@@ -44,7 +49,7 @@ pub fn refresh(home: &Path, project: &str, cancel: &impl Fn() -> bool) -> R<Valu
         }
         observed.insert((id.clone(), client.to_owned()));
         let files: Vec<_> = segments.into_values().collect();
-        snapshot::body(home, &tx, project, &id, client, &files, generation, cancel)?;
+        snapshot::body(home, &tx, &p, &id, client, &files, generation, cancel)?;
     }
     for (id, client, sig) in prior {
         if observed.contains(&(id.clone(), client.clone())) {
@@ -114,9 +119,10 @@ pub fn refresh(home: &Path, project: &str, cancel: &impl Fn() -> bool) -> R<Valu
     )
 }
 
-// Read-only on-disk attribution for a single session id. Used when a session is
-// moved or resumed under a different cwd than session_meta.cwd. Writes nothing
-// to SQLite.
+// Read-only on-disk attribution for a single session id. Used when an engine
+// reports a project cwd that differs from session_meta.cwd (for example Codex
+// Desktop agent threads whose runtime cwd is the home directory while the
+// rollout files keep the original project path). Writes nothing to SQLite.
 pub fn resolve_session_project(
     home: &Path,
     session_id: &str,
@@ -140,6 +146,8 @@ pub fn resolve_session_project(
             excluded_projects.insert(p.clone());
         }
     }
+    // A session can only be ambiguous on disk when distinct non-excluded
+    // directories own its id; stale SQLite rows cannot create ambiguity here.
     found.retain(|p| !excluded_projects.contains(p));
     if found.len() == 1 {
         let p = found.into_iter().next().unwrap();
@@ -160,7 +168,6 @@ pub fn resolve_session_project(
 #[cfg(test)]
 mod session_resolve_tests {
     use super::*;
-    use std::fs;
 
     fn make_home(tag: &str) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
         let base = std::env::temp_dir().join(format!("session-resolve-{tag}-{}", std::process::id()));
@@ -215,7 +222,8 @@ mod session_resolve_tests {
             resolve_session_project(&home, "s-dup", "codex", &|| false).unwrap()["status"],
             "ambiguous"
         );
-        assert!(!crate::platform::archive(&home).join(snapshot::NAME).exists());
+        // Read-only guarantee: resolving never creates the snapshot database.
+        assert!(!home.join("Library/Caches/local.memorypalace.reader/snapshot-v1.sqlite").exists());
         let _ = fs::remove_dir_all(home.parent().unwrap());
     }
 }

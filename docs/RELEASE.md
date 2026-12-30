@@ -1,31 +1,43 @@
 # 发布检查
 
-- `tests/codex_handoff.py <Codex 可执行文件>` 用隔离账户目录启动真实 App Server，通过 `thread/start` 和 `mcpServer/tool/call` 验证显式只读和默认模式。Windows 流程额外模拟原目录受限、备用目录导出成功后消费者读文件被拒绝，逐页核对同一份合成正文。测试仅在临时目录设置拒绝规则，不发起模型轮次。分别记录安装器文件读回、客户端分页传输、真实助手接续和客户端文件直读的结果。
+本仓库是唯一源码真源；对外发布树（`~/project-memory-public`）不再手改。安装器位于 `scripts/`，只安装现役的整片召回、压缩快照、continue-session skill 与 macOS 阅读器，不含已退役的抽取链与 Windows 专有代码。
 
-- Windows 检查两端 MCP 实际返回的合成导出文件。NTFS 测试只在临时目录模拟原导出位置拒绝访问，核对新文件读回、旧文件保留和原权限不变。预检应汇总多个失败目标，对共享主库只请求读写。参见 [Windows 文件访问权限](https://learn.microsoft.com/en-us/windows/win32/fileio/file-access-rights-constants) 和 [SQLite WAL 生命周期](https://sqlite.org/wal.html)。
-
-- 确认 git status 包含新增源码、两个 Cargo.lock、插件隐藏清单、Swift 资源和测试。检查暂存区排除凭据、备份、快照、真实会话、数据库、构建目录和用户绝对路径。保留 MIT 许可与 Rendering/markdown-it-LICENSE。公开版用系统符号区分客户端，不分发 App Store 图标。
-- 运行以下命令。设置 PYTHONPATH 为 src。Windows 使用 PowerShell 时用 `$env:PYTHONPATH='src'` 和 `$env:PYTHONUTF8='1'`。
-- macOS 从源码构建的本地签名不提供 Developer ID 或公证。分发预构建程序时另做签名、公证和完整性验收。
-- [三平台自动验收](https://github.com/JC-SYSU/project-memory/actions/workflows/portable.yml)覆盖 Windows、macOS 和 Ubuntu 的 Rust、Python 测试及隔离安装、重复安装、未受信激活拦截和回退。以相应版本的运行结果为准。Windows 下用创建时间和修改时间记录源变动，文件身份字段不及 Unix 完整。普通用户的链接权限、目录大小写及不同驱动器别名要另外复测。
-- 在干净用户环境验证真实客户端信任、手动和自动压缩、收费服务授权、跨会话读取与升级回退。CI 不代替这些项目。
-- Windows 在 Python 3.12 和 3.14 下通过 Windows PowerShell 执行四条生成的 Codex 命令，检查提醒、入队、回填及回执。复核原版四条命令的迁移、已手动修复的安装升级、保留其他钩子和回退。真实桌面客户端需另测。参考 [PowerShell 调用运算符](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_operators#call-operator-) 与 [Codex 钩子命令执行逻辑](https://github.com/openai/codex/blob/rust-v0.177.4/codex-rs/hooks/src/engine/command_runner.rs#L451-L518)。
+## 发布树生成
 
 ```sh
-cargo build --locked --release --bins --manifest-path native/transcript/Cargo.toml
-cargo test --locked --manifest-path native/transcript/Cargo.toml
-cargo test --locked --manifest-path cc-integration/session-snapshot-compact/native/Cargo.toml
-python3 -m pip install -r requirements.txt pytest
-python3 -m pytest tests cc-integration/tests -q
-python3 tests/isolated_install.py
-claude plugin validate cc-integration/session-snapshot-compact
-claude plugin test cc-integration/session-snapshot-compact
+python3 -B scripts/release.py --dest /tmp/pm-release-out   # 输出目录必须不存在或为空
 ```
 
-参考 [Windows 链接权限](https://docs.python.org/3/library/os.html#os.symlink)、[Claude Code hook shell](https://code.claude.com/docs/en/hooks)、[系统凭据库](https://keyring.readthedocs.io/en/latest/) 和 [Git 稀疏检出](https://git-scm.com/docs/git-sparse-checkout)。
+脚本按本文件与 `STRUCTURE.md` 的边界复制发布文件（排除 `docs/archive/`、`tools-archive/`、`docs/STRUCTURE.md`、`docs/RUNTIME_PATHS.md`、`docs/README.md` 以及本机数据与构建产物），生成公开 `.gitignore`，并在结束前扫描输出树：出现本机用户路径、私人标识、密钥模式或真实数据库/会话数据即报错退出。更新 `pmp`（`~/project-memory-public`）时先生成到临时目录，再同步到 pmp 工作树（保留其 `.git`）。
 
-## Windows 后台进程
+## 自动检查
 
-v2026.12.14.4 对运行时的 Rust 快照刷新、三个捕获入口唤醒的 Worker 和健康检查子进程使用 CREATE_NO_WINDOW。保留 MCP 标准流、超时和退出码。客户端启动 MCP、PowerShell 或插件时的窗口由启动方控制。
+```sh
+python3 -B tests/run_isolated_acceptance.py
+```
 
-自动测试检查子进程控制台句柄、管道、退出码和连续 20 次刷新。另在交互桌面分别测试 Codex 与 Claude Code。记录客户端版本、操作和出现窗口的时刻。先单独提交普通消息，再分别做 20 次召回、会话读取与分页接续、手动压缩和退出。验收时确认无黑窗、前台输入焦点不变，检查回填回执。安装及手动配置终端仍应可见。
+隔离验收会先构建 `native/transcript` 的 release 二进制并运行 Rust 单测，再用临时 HOME 运行 `tests/` 下的全部测试，包括：
+
+- `tests/test_install.py`：安装器布局、模板与配置合并、冲突拦截、升级与回退、事务中途并发写入保护、隔离安装（预览不写盘；在临时 HOME 完成 `--apply`、重复 `--apply` 幂等、`--check` 待验证返回 2、未受信时 `--activate-codex` 拒绝、`--rollback` 清除注册但保留 release）。隔离安装测试使用当前 Python 与预先构建的二进制，通过临时 venv 的 `.pth` 复用依赖；不做网络下载。
+- `tests/test_isolated_acceptance.py` 等既有测试：MCP、快照召回、切片、导出、双客户端。
+
+本机生产门控（不在仓库内）另行检查真实配置、hook、已安装二进制与两个客户端的压缩组件：
+
+```sh
+python3 -B ~/.codex/project-memory/tests/run_production_gate.py
+```
+
+## 发布前人工核对
+
+- 仓库内 `scripts/`、`templates/` 与 `INSTALL.md` 不得写死本机绝对路径：用 `grep -rnE "/Users/[a-z]|/home/[a-z]" scripts templates INSTALL.md` 检查应无结果（安装器生成的安装副本用 `${HOME}` / 相对路径）。
+- 模板只含现役组件：`templates/codex/hooks.example.json` 只有 `UserPromptSubmit` 与 `SessionStart(compact)`；`templates/claude/` 只有 `SessionStart` 提醒、可选 `PreToolUse` 路由与 MCP wrapper；不得出现 `PreCompact` / `SessionEnd` 抽取 hook、`cc-integration`、`token_budget`、`PROJECT_MEMORY_*` 环境变量。
+- 暂存区排除凭据、备份、快照、真实会话、数据库、构建目录、`.DS_Store`、`signing-certificate.pem`、`docs/archive/` 与 `tools-archive/`；保留 MIT 许可与第三方许可文件（如 `apps/MemoryPalaceReader/Rendering/markdown-it-LICENSE`）。
+- 检查 `git status` 包含新增源码、Cargo.lock、Swift 资源、模板与测试；安装器 payload 白名单不包含本地状态与归档目录。
+- macOS App 从源码构建使用本机签名身份；分发预构建程序需另行签名、公证与完整性验收。
+- 在干净用户环境验证真实客户端信任、手动与自动压缩、升级与回退；隔离测试不代替这些项目。本机现有运行目录尚未切换到安装器，正式切换步骤见 `INSTALL.md`「当前限制与 TODO」。
+
+## 当前未完成（TODO）
+
+- `.github/workflows/ci.yml` 与跨平台自动验收（尚未建立）。
+- 旧公开安装脚本中仍可能复用的能力（`install_codex.py` / `install_claude.py` 的精简手工渲染、历史回填等）未迁入；抽取相关脚本与 Windows 专有部分明确不迁入。
+- 在真实用户目录执行安装器切换，并确认本机旧配置（兼容壳、手工软链）迁移后的客户端行为。

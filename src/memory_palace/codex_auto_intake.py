@@ -1,4 +1,8 @@
-"""Source admission for automatic Codex hooks, not manual intake."""
+"""Codex rollout admission filter shared by session indexing and recall.
+
+Subagent/exec rollouts are excluded from automatic indexing based on explicit
+rollout metadata only.
+"""
 
 import json
 

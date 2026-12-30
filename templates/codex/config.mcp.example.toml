@@ -1,0 +1,11 @@
+# Project Memory MCP server for Codex (example).
+# Append to ~/.codex/config.toml; merge with existing [mcp_servers.*] stanzas.
+# Placeholders: <PYTHON> = interpreter with the memory-palace package installed
+# (e.g. `<PYTHON> -m pip install -e <PM_REPO>`), or keep the compatibility shell
+# path "<PM_REPO>/src/memory_palace_recall_mcp_server.py" instead of "-m ...".
+
+[mcp_servers.memory_palace_recall]
+command = "<PYTHON>"
+args = ["-B", "-m", "memory_palace.recall_mcp_server"]
+startup_timeout_sec = 10.0
+tool_timeout_sec = 30.0

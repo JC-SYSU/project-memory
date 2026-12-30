@@ -25,6 +25,10 @@ private struct ClientMark:View{
     enum Style {case list(selected:Bool),reader}
     let client:String,style:Style
     @Environment(\.readerTheme) private var theme
+    private static func load(_ name:String)->NSImage{
+        NSImage(contentsOf:Bundle.main.url(forResource:name+"-mark",withExtension:"png",subdirectory:"ClientIcons")!)!
+    }
+    private static let gpt=load("ChatGPT"),claude=load("Claude")
     private var size:CGFloat{
         switch style{case .list:return 11;case .reader:return 13}
     }
@@ -38,7 +42,7 @@ private struct ClientMark:View{
         }
     }
     var body:some View{
-        Image(systemName:client=="codex" ? "chevron.left.forwardslash.chevron.right":"terminal")
+        Image(nsImage:client=="codex" ? Self.gpt:Self.claude).renderingMode(.template)
             .resizable().scaledToFit().frame(width:size,height:size).foregroundStyle(ink).accessibilityHidden(true)
     }
 }
@@ -156,7 +160,6 @@ struct ReaderWindow: View {
     @ObservedObject var lib:Library
     @AppStorage("library.hideEmpty") private var hideEmpty=true
     @AppStorage("library.titleMode") private var titleMode=TitleMode.lastUser
-    @State private var notesMode=false
     @State private var query=""
     @State private var focusRequest=0
     @State private var jump:MessageHit?
@@ -206,7 +209,6 @@ struct ReaderWindow: View {
                         if lib.searchRow(k) != nil {
                             let selected=lib.path==k.path && lib.sid==k.id && jump?.id==hit.id
                             Button{
-                                notesMode=false
                                 if lib.path != k.path{lib.choose(k.path)}
                                 jump=hit;jumpSequence+=1;lib.chooseSession(k.id)
                             } label:{
@@ -229,9 +231,9 @@ struct ReaderWindow: View {
     }
     @StateObject private var titles=PalaceTitles()
     private func name(_ s:Session)->String{s.displayTitle(titleMode,summary:titles.labels[TitleKey(path:lib.path,id:s.id,client:s.client)])}
-    private var visibleProjects:[RowSection<Project>]{lib.projectsSections(pins.projects,periods,hideEmpty:hideEmpty && !notesMode)}
+    private var visibleProjects:[RowSection<Project>]{lib.projectsSections(pins.projects,periods,hideEmpty:hideEmpty)}
     private func repairSelection(){
-        if hideEmpty && !notesMode && !lib.hasSessions(lib.path){lib.choose(visibleProjects.first?.items.first?.id ?? "")}
+        if hideEmpty && !lib.hasSessions(lib.path){lib.choose(visibleProjects.first?.items.first?.id ?? "")}
     }
     @Environment(\.openSettings) private var openSettings
     @AppStorage("appearance.liquidGlass") private var glassEnabled=false
@@ -255,10 +257,7 @@ struct ReaderWindow: View {
     }
     @State private var paint=ThemePaint(colors:.garden)
     private var theme:ThemePaint{reduceMotion ? ThemePaint(colors:destination.colors):paint}
-    private var destination:ReaderTheme{
-        guard !notesMode else{return .garden}
-        return ReaderTheme(client:current?.client)
-    }
+    private var destination:ReaderTheme{ReaderTheme(client:current?.client)}
     @MainActor private func fade(to target:ReaderTheme) async{
         let start=paint,clock=ContinuousClock(),began=clock.now
         while !Task.isCancelled{
@@ -291,7 +290,6 @@ struct ReaderWindow: View {
     @StateObject private var pins=ReaderPins()
     @State private var periods=RowPeriods()
     @State private var listDates=ListDates()
-    @StateObject private var book=MemoryBook()
     var current:Session? {lib.currentSession}
     private var readerActions:ReaderActions{
         var actions=ReaderActions()
@@ -300,9 +298,8 @@ struct ReaderWindow: View {
         actions.refresh={lib.refreshSessions()}
         #endif
         let path=lib.path
-        guard !path.isEmpty,launching==nil,!book.showing else{return actions}
+        guard !path.isEmpty,launching==nil else{return actions}
         if !handingOff{actions.newSession={requestLaunch(LaunchTarget(project:path,session:nil))}}
-        guard !notesMode else{return actions}
         if let session=current{
             if session.available && !handingOff{actions.resume={requestLaunch(LaunchTarget(project:path,session:session))}}
             actions.pinLabel=pins.sessions[path]?.contains(session.id)==true ? "取消置顶当前会话":"置顶当前会话"
@@ -357,10 +354,9 @@ struct ReaderWindow: View {
         }
         .task(id:destination){await fade(to:destination)}
         .frame(minWidth:740,minHeight:430).onAppear{lib.start()}
-        .onChange(of:notesMode){_,v in if v {book.open(lib.path)}else{repairSelection()}}
         .onChange(of:hideEmpty){_,_ in repairSelection()}
         .onChange(of:lib.indexing){_,v in if !v{repairSelection()}}
-        .onChange(of:lib.path){_,path in book.reset();if notesMode {book.open(path)}}.onReceive(NotificationCenter.default.publisher(for:NSApplication.willTerminateNotification)){ _ in lib.stop() }
+        .onReceive(NotificationCenter.default.publisher(for:NSApplication.willTerminateNotification)){ _ in lib.stop() }
     }
     private var newSessionButton:some View{
         Button{requestLaunch(LaunchTarget(project:lib.path,session:nil))} label:{Label("新建会话",systemImage:"plus").labelStyle(.iconOnly)}
@@ -391,17 +387,8 @@ struct ReaderWindow: View {
     }
     private var indexPane:some View{
         VStack(alignment:.leading,spacing:0){
-            HStack(spacing:2){ForEach([false,true],id:\.self){mode in
-                Button{notesMode=mode} label:{Text(mode ? "记忆":"会话").frame(maxWidth:.infinity).padding(.vertical,4)
-                    .foregroundStyle(notesMode==mode ? theme.accent:theme.ink)
-                    .background(notesMode==mode ? theme.paper:.clear,in:RoundedRectangle(cornerRadius:9,style:.continuous))
-                    .shadow(color:notesMode==mode ? .black.opacity(0.09):.clear,radius:1,y:1)}
-                    .buttonStyle(PalacePlain()).accessibilityAddTraits(notesMode==mode ? .isSelected:[])
-            }}.padding(3).background(theme.side,in:RoundedRectangle(cornerRadius:11,style:.continuous))
-                .padding(.horizontal,9).padding(.top,18).padding(.bottom,16)
-            Text(notesMode ? "最近入库 ↓":"最近活跃 ↓").font(face.caption).foregroundStyle(theme.faint).padding(.leading,17).padding(.bottom,12)
-            if notesMode {MemoryList(book:book)}
-            else if lib.sessions.isEmpty {placeholder(lib.indexing ? "正在索引会话…" : "此项目没有会话")}
+            Text("最近活跃 ↓").font(face.caption).foregroundStyle(theme.faint).padding(.leading,17).padding(.top,18).padding(.bottom,12)
+            if lib.sessions.isEmpty {placeholder(lib.indexing ? "正在索引会话…" : "此项目没有会话")}
             else{
                 PalaceRows(sections:lib.sessionsSections(pins.sessions[lib.path] ?? [],periods),selected:lib.sid,choose:selectSession,commands:{s in [
                     RowCommand(label:"继续会话",hoverIcon:"arrow.turn.up.right",disabled:!s.available || handingOff){requestLaunch(LaunchTarget(project:lib.path,session:s))},
@@ -423,7 +410,7 @@ struct ReaderWindow: View {
     }
     private var detailPane:some View{
             VStack(alignment:.leading,spacing:0){
-                if notesMode {MemoryDetail(book:book,project:lib.path,name:lib.name(for:lib.path)){launchStatus=$0}} else if let s=current {
+                if let s=current {
                     VStack(alignment:.leading,spacing:8){
                         Text("SESSION TRANSCRIPT").font(.caption.monospaced().weight(.semibold)).tracking(2).foregroundStyle(theme.accent)
                         Text(name(s)).font(.custom("Songti SC",size:28).weight(.semibold)).lineLimit(2)
@@ -439,7 +426,8 @@ struct ReaderWindow: View {
                             if messages.indices.contains(i),messages[i].body==hit.body{return i}
                             return messages.firstIndex{$0.body==hit.body && $0.user==hit.mine}
                         }
-                        MarkdownPane(key:s.id+"@"+String(lib.transcriptRevision)+"#"+String(jumpSequence),anchor:ordinal,transcript:TranscriptPages(count:messages.count){range in messages[range].map{
+                        let origin=MessageOrigin(client:s.author,sessionID:s.id,project:lib.path)
+                        MarkdownPane(key:s.id+"@"+String(lib.transcriptRevision)+"#"+String(jumpSequence),anchor:ordinal,origin:origin,transcript:TranscriptPages(count:messages.count){range in messages[range].map{
                             MarkdownEntry(body:$0.body,label:($0.user ? "你":s.author)+"　"+compactDate($0.time,calendar:calendar,asOf:asOf),mine:$0.user)
                         }})
                     } else {placeholder(lib.reading)}

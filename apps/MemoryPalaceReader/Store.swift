@@ -8,11 +8,10 @@ struct Wire: Decodable {
 }
 struct Project: Identifiable {
     let id: String
-    let memories:Int
     var latest: Double
     let name:String
-    init(id:String,memories:Int,latest:Double){
-        self.id=id;self.memories=memories;self.latest=latest
+    init(id:String,latest:Double){
+        self.id=id;self.latest=latest
         name=URL(fileURLWithPath:id).lastPathComponent
     }
 }
@@ -33,7 +32,7 @@ enum LibraryEvent {
         switch e.kind{
         case "project":
             guard let p=e.path else{return nil}
-            self = .project(Project(id:p,memories:e.count ?? 0,latest:e.time ?? 0))
+            self = .project(Project(id:p,latest:e.time ?? 0))
         case "session":
             guard let p=e.path,let id=e.id,let client=e.client else{return nil}
             self = .session(p,Session(id:id,title:e.title ?? id,client:client,time:e.time ?? 0,available:e.available ?? false))

@@ -4,13 +4,13 @@ import json
 import os
 import stat
 import tempfile
-from pathlib import Path
 from datetime import datetime
+from pathlib import Path
 
 
 def check_snapshot_access(home, *, create=False):
     """Exercise the current account's access. Never rewrite a receipt or its ACL."""
-    folder = home / ".memory-palace-runtime/data/codex-snapshots"
+    folder = home / ".codex/session-snapshots"
     log = folder / "hook-log.jsonl"
     try:
         if create:
@@ -35,7 +35,7 @@ def check_snapshot_access(home, *, create=False):
             pass
     except OSError as error:
         raise ValueError(
-            f"快照目录或回执无法读写 {folder}。请在与 Codex 相同的普通用户下运行，"
+            f"快照目录或回执无法读写 {folder}。请在与客户端相同的普通用户下运行，"
             "按指南核对目录与 hook-log.jsonl 的权限。安装器未调整访问控制。"
         ) from error
 
@@ -49,9 +49,8 @@ def regular_file(path):
 
 
 def receipt(home, client, since):
-    data = home / ".memory-palace-runtime/data"
     if client == "codex":
-        log = data / "codex-snapshots/hook-log.jsonl"
+        log = home / ".codex/session-snapshots/hook-log.jsonl"
         if not regular_file(log):
             return False
         with log.open(encoding="utf-8") as stream:
@@ -70,7 +69,7 @@ def receipt(home, client, since):
             and row.get("rows", 0) > 0
             and 0 < row["chars"] <= row["budget"]
         )
-    for log in (data / "claude-snapshots").glob("*/last-compaction.json"):
+    for log in (home / ".claude/session-snapshots").glob("*/last-compaction.json"):
         if log.stat().st_mtime < since:
             continue
         row = json.loads(log.read_text(encoding="utf-8"))

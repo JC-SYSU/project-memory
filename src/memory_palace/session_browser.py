@@ -11,8 +11,8 @@ Sources are the clients' own transcript files, never palace Captures:
   id and are read in timestamp order as one conversation.
 
 Only visible user and assistant text is returned (see ``visible_text``).
-Sessions the palace processed earlier whose raw files are gone are reported
-as unavailable; their content is never reconstructed from Captures.
+Sessions whose raw transcript cannot be read are reported as unavailable;
+their content is never reconstructed from Captures.
 """
 
 from __future__ import annotations
@@ -21,10 +21,10 @@ import glob
 import json
 import os
 import re
-import sqlite3
+import time
 from dataclasses import dataclass, field
-from pathlib import Path
 
+from .diag_log import log_event, short_error
 from .claude_code_transcript import CompileError, compile_visible_messages
 from .codex_normalizer import NormalizationError, normalize_capture
 from .fork_registry import load_fork_edge
@@ -37,12 +37,12 @@ __all__ = [
     "SessionInfo",
     "Message",
     "list_sessions",
+    "locate_session_target",
     "locate_session_project",
     "read_session",
 ]
 
 CC_PREFIX = "claude-code-v1:"
-CHATGPT_PREFIX = "chatgpt-web-"
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _TITLE_CHARS = 60
 
@@ -122,15 +122,13 @@ def _cc_file_cwd(path: str) -> str | None:
 
 def _discover_claude_code(project: str) -> dict[str, list[str]]:
     found: dict[str, list[str]] = {}
-    pattern = (_cc_project_dir(project) if os.name != "nt" else
-               os.path.join(_home(), ".claude", "projects", "*"))
-    for path in glob.glob(os.path.join(pattern, "*.jsonl")):
+    for path in glob.glob(os.path.join(_cc_project_dir(project), "*.jsonl")):
         session_uuid = os.path.basename(path)[: -len(".jsonl")]
         if not _UUID.fullmatch(session_uuid):
             continue
         # The directory encoding is lossy (/, ., _ and - all become -), so the
         # recorded cwd decides membership.
-        if os.path.normcase(_cc_file_cwd(path) or "") != os.path.normcase(project):
+        if _cc_file_cwd(path) != project:
             continue
         found[session_uuid] = [path]
     return found
@@ -147,12 +145,14 @@ def _codex_files() -> list[str]:
 
 def _discover_codex(project: str) -> dict[str, list[str]]:
     by_id: dict[str, dict[str, str]] = {}
+    skipped = 0
     for path in _codex_files():
         try:
             meta = read_session_metadata(path)
         except ProjectPathError:
+            skipped += 1
             continue
-        if os.path.normcase(meta.cwd) != os.path.normcase(project):
+        if meta.cwd != project:
             continue
         # Same segment can exist as live .jsonl and archived .zst; prefer plain.
         segment = os.path.basename(path)
@@ -162,31 +162,11 @@ def _discover_codex(project: str) -> dict[str, list[str]]:
         current = by_id.setdefault(meta.session_id, {}).get(segment)
         if current is None or (current.endswith(".zst") and not path.endswith(".zst")):
             by_id[meta.session_id][segment] = path
+    if skipped:
+        log_event("session_browser", "discover_codex_skipped", project=project,
+                  skipped_files=skipped)
     # Segment file names start with rollout-<start time>, so name order is time order.
     return {sid: [segments[k] for k in sorted(segments)] for sid, segments in by_id.items()}
-
-
-def _palace_known_sessions(project: str) -> dict[str, str]:
-    """source_session_id -> client for sessions the palace processed before."""
-    database = project_paths_for_cwd(project).database_path
-    if not os.path.exists(database):
-        return {}
-    uri = Path(database).absolute().as_uri() + "?mode=ro"
-    try:
-        conn = sqlite3.connect(uri, uri=True, timeout=2)
-        try:
-            rows = conn.execute("SELECT DISTINCT source_session_id FROM extraction_jobs").fetchall()
-        finally:
-            conn.close()
-    except sqlite3.Error:
-        return {}
-    known: dict[str, str] = {}
-    for (sid,) in rows:
-        if sid.startswith(CC_PREFIX):
-            known[sid[len(CC_PREFIX):]] = "claude-code"
-        elif not sid.startswith(CHATGPT_PREFIX):
-            known[sid] = "codex"
-    return known
 
 
 # ----------------------------------------------------------------- reading
@@ -243,16 +223,12 @@ def _collect(project: str) -> dict[str, SessionInfo]:
         sessions[sid] = SessionInfo(sid, "claude-code", True, files)
     for sid, files in _discover_codex(project).items():
         sessions[sid] = SessionInfo(sid, "codex", True, files)
-    for sid, client in _palace_known_sessions(project).items():
-        if sid not in sessions:
-            sessions[sid] = SessionInfo(
-                sid, client, False, unavailable_reason="raw_transcript_missing"
-            )
     return sessions
 
 
 def list_sessions(project: str, *, include_empty: bool = False) -> list[SessionInfo]:
     """All sessions of ``project``, newest first; unavailable ones are kept and flagged."""
+    started = time.perf_counter()
     result: list[SessionInfo] = []
     for info in _collect(project).values():
         if info.available:
@@ -263,41 +239,84 @@ def list_sessions(project: str, *, include_empty: bool = False) -> list[SessionI
                         info.client, info.files, project=project, session_id=info.session_id
                     ),
                 )
-            except (OSError, NormalizationError, CompileError, UnicodeDecodeError):
+            except (OSError, NormalizationError, CompileError, UnicodeDecodeError) as exc:
                 info.available = False
                 info.unavailable_reason = "raw_transcript_unreadable"
+                log_event("session_browser", "session_unreadable", project=project,
+                          session_id=info.session_id, client=info.client,
+                          files_count=len(info.files), error_type=type(exc).__name__,
+                          error_code="raw_transcript_unreadable", error=short_error(exc))
             if info.available and info.message_count == 0 and not include_empty:
                 continue
         result.append(info)
     result.sort(key=lambda s: (s.updated_at or "", s.session_id), reverse=True)
+    log_event("session_browser", "list_sessions", project=project,
+              session_count=len(result),
+              unavailable_count=sum(1 for s in result if not s.available),
+              include_empty=include_empty,
+              duration_ms=round((time.perf_counter() - started) * 1000, 1))
     return result
 
 
-def locate_session_project(session_id: str) -> str | None:
-    """The cwd that owns ``session_id`` across all of this user's transcripts.
+def locate_session_target(session_id: str) -> tuple[str, str] | None:
+    """Resolve a unique session prefix to ``(owning cwd, full session id)``.
 
-    Exact ids only; prefixes are resolved within one project by ``_resolve``.
-    Used to offer cross-project continuation without guessing.
+    This is deliberately a discovery-only operation.  It does not authorize
+    access.  Returning the full id lets the authorization gate bind approval
+    to the same session even when the agent supplied an 8-character prefix.
+    A prefix matching more than one project or client is ambiguous and must
+    not be turned into a cross-project offer.
     """
     wanted = session_id.strip()
     if wanted.startswith(CC_PREFIX):
         wanted = wanted[len(CC_PREFIX):]
-    if not _UUID.fullmatch(wanted):
-        return None
-    for path in glob.glob(os.path.join(_home(), ".claude", "projects", "*", f"{wanted}.jsonl")):
-        cwd = _cc_file_cwd(path)
-        if cwd:
-            return cwd
+    if not re.fullmatch(r"[0-9a-f-]+", wanted) or len(wanted) < 8:
+        log_event("session_browser", "locate_error", session_id=session_id,
+                  error_code="invalid_argument", error_type="SessionBrowserError")
+        raise SessionBrowserError("invalid_argument")
+
+    candidates: set[tuple[str, str, str]] = set()
+    for path in glob.glob(os.path.join(_home(), ".claude", "projects", "*", "*.jsonl")):
+        session_uuid = os.path.basename(path)[: -len(".jsonl")]
+        if _UUID.fullmatch(session_uuid) and session_uuid.startswith(wanted):
+            cwd = _cc_file_cwd(path)
+            if cwd:
+                candidates.add((cwd, session_uuid, "claude-code"))
+
     for path in _codex_files():
-        if wanted not in os.path.basename(path):
-            continue
         try:
             meta = read_session_metadata(path)
         except ProjectPathError:
             continue
-        if meta.session_id == wanted:
-            return meta.cwd
+        if meta.session_id.startswith(wanted):
+            candidates.add((meta.cwd, meta.session_id, "codex"))
+
+    if len(candidates) > 1:
+        log_event("session_browser", "locate_error", session_id=session_id,
+                  error_code="ambiguous_session", candidate_count=len(candidates),
+                  error_type="SessionBrowserError")
+        raise SessionBrowserError("ambiguous_session")
+    if candidates:
+        cwd, full_id, client = next(iter(candidates))
+        log_event("session_browser", "locate_found", session_id=session_id,
+                  full_session_id=full_id, client=client, project=cwd)
+        return cwd, full_id
+    log_event("session_browser", "locate_not_found", session_id=session_id)
     return None
+
+
+def locate_session_project(session_id: str) -> str | None:
+    """Return a unique owning cwd for compatibility with older callers.
+
+    Ambiguous or malformed input remains a non-offer result here.  New access
+    control code should use :func:`locate_session_target` so it can preserve
+    the canonical full session id and the fixed error code.
+    """
+    try:
+        target = locate_session_target(session_id)
+    except SessionBrowserError:
+        return None
+    return target[0] if target else None
 
 
 def _resolve(sessions: dict[str, SessionInfo], session_id: str) -> SessionInfo:
@@ -305,13 +324,18 @@ def _resolve(sessions: dict[str, SessionInfo], session_id: str) -> SessionInfo:
     if wanted.startswith(CC_PREFIX):
         wanted = wanted[len(CC_PREFIX):]
     if not wanted or not re.fullmatch(r"[0-9a-f-]+", wanted):
+        log_event("session_browser", "resolve_error", session_id=session_id,
+                  error_code="invalid_argument", session_count=len(sessions))
         raise SessionBrowserError("invalid_argument")
     if wanted in sessions:
         return sessions[wanted]
     matches = [sid for sid in sessions if sid.startswith(wanted)]
     if len(wanted) >= 8 and len(matches) == 1:
         return sessions[matches[0]]
-    raise SessionBrowserError("ambiguous_session" if len(matches) > 1 else "unknown_session")
+    error_code = "ambiguous_session" if len(matches) > 1 else "unknown_session"
+    log_event("session_browser", "resolve_error", session_id=session_id,
+              error_code=error_code, match_count=len(matches), session_count=len(sessions))
+    raise SessionBrowserError(error_code)
 
 
 def read_session(
@@ -329,15 +353,26 @@ def read_session(
     with ``truncated_message`` set, so reading always makes progress.
     """
     if offset < 0 or max_messages < 1 or max_chars < 1:
+        log_event("session_browser", "read_session_error", project=project,
+                  session_id=session_id, error_code="invalid_argument",
+                  error_type="SessionBrowserError")
         raise SessionBrowserError("invalid_argument")
     info = _resolve(_collect(project), session_id)
     if not info.available:
+        log_event("session_browser", "read_session_error", project=project,
+                  session_id=info.session_id, client=info.client,
+                  error_code="session_unavailable",
+                  unavailable_reason=info.unavailable_reason)
         raise SessionBrowserError("session_unavailable")
     try:
         messages = _load_messages(
             info.client, info.files, project=project, session_id=info.session_id
         )
-    except (OSError, NormalizationError, CompileError, UnicodeDecodeError):
+    except (OSError, NormalizationError, CompileError, UnicodeDecodeError) as exc:
+        log_event("session_browser", "read_session_error", project=project,
+                  session_id=info.session_id, client=info.client,
+                  error_code="session_unavailable", error_type=type(exc).__name__,
+                  error=short_error(exc))
         raise SessionBrowserError("session_unavailable") from None
     _summarize(info, messages)
 

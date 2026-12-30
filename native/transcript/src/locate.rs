@@ -57,3 +57,4 @@ pub enum Files {
 pub(super) fn codex_root(home: &Path) -> PathBuf {
     home.join(".codex/sessions")
 }
+

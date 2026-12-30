@@ -1,0 +1,92 @@
+{
+  "fill": {
+    "automatic-gradient": "extended-srgb:0.21176,0.36863,0.31373,1.00000"
+  },
+  "groups": [
+    {
+      "name": "Ivory-portal",
+      "layers": [
+        {
+          "name": "Ivory-portal",
+          "image-name": "04-Ivory-portal.svg",
+          "glass": false
+        }
+      ],
+      "lighting": "individual",
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.32
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": false,
+        "value": 0.5
+      }
+    },
+    {
+      "name": "Gilded-page",
+      "layers": [
+        {
+          "name": "Gilded-page",
+          "image-name": "03-Gilded-page.svg",
+          "glass": false
+        }
+      ],
+      "lighting": "individual",
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.38
+      },
+      "specular": true,
+      "translucency": {
+        "enabled": false,
+        "value": 0.5
+      }
+    },
+    {
+      "name": "Celadon-reveal",
+      "layers": [
+        {
+          "name": "Celadon-reveal",
+          "image-name": "02-Celadon-reveal.svg",
+          "glass": false
+        }
+      ],
+      "lighting": "individual",
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.24
+      },
+      "specular": false,
+      "translucency": {
+        "enabled": false,
+        "value": 0.5
+      }
+    },
+    {
+      "name": "Inward-light",
+      "layers": [
+        {
+          "name": "Inward-light",
+          "image-name": "01-Inward-light.svg",
+          "glass": false
+        }
+      ],
+      "lighting": "individual",
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.08
+      },
+      "specular": false,
+      "translucency": {
+        "enabled": false,
+        "value": 0.5
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  }
+}

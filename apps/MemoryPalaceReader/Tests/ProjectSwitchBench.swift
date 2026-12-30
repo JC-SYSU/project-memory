@@ -11,7 +11,7 @@ import Foundation
         func id(_ i:Int)->String{let s=String(i);return "s"+String(repeating:"0",count:12-s.count)+s}
         var reference=[[Session]]()
         for (p,path) in paths.enumerated(){
-            lib.applyScan([.project(Project(id:path,memories:0,latest:0))])
+            lib.applyScan([.project(Project(id:path,latest:0))])
             var expected=[Session]()
             for offset in stride(from:0,to:n,by:40){
                 var batch=[LibraryEvent]()

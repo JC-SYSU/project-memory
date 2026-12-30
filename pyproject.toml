@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "memory-palace"
+version = "1.14.1"
+description = "Memory Palace recall MCP server, session export CLI, and Codex recall hook"
+requires-python = ">=3.10"
+# 依赖依据：src/memory_palace 的实际 import（mcp、pydantic、anyio、jieba、rollout_io 的 zstandard）
+# 以及公开树 requirements.txt 的约束；本机 main venv：mcp 1.14.1、pydantic 2.12.4、anyio 4.13.0、
+# jieba 0.42.1、zstandard 0.23.0（Python 3.11.15）。
+dependencies = [
+    "mcp>=1.14.1,<2",
+    "pydantic>=2,<3",
+    "anyio>=4,<5",
+    "jieba==0.42.1",
+    'zstandard; python_version < "3.14"',
+]
+
+[project.scripts]
+memory-palace-recall = "memory_palace.recall_mcp_server:main"
+memory-palace-sessions = "memory_palace.sessions_cli:main"
+memory-palace-codex-hook = "memory_palace.codex_recall_hook:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+memory_palace = ["*.swift"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = ["docs/archive", "tools-archive", "native", "apps", "integrations", "skills"]

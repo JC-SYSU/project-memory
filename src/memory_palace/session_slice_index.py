@@ -16,9 +16,11 @@ import time
 import unicodedata
 from pathlib import Path
 from contextlib import closing
+from urllib.parse import quote
 
 import jieba
 
+from .diag_log import log_event, short_error
 from .project_paths import project_paths_for_cwd
 from .codex_auto_intake import excluded_from_auto_intake
 from .session_browser import _collect, _load_messages
@@ -150,7 +152,13 @@ def update_session(db: sqlite3.Connection, project: str, info) -> int:
 
 
 def refresh(project: str) -> dict:
-    db = _writer(project)
+    started = time.perf_counter()
+    try:
+        db = _writer(project)
+    except Exception as exc:
+        log_event("session_slice_index", "refresh_error", project=project,
+                  error_type=type(exc).__name__, error=short_error(exc))
+        raise
     updated = 0
     failures = []
     try:
@@ -163,6 +171,10 @@ def refresh(project: str) -> dict:
                 updated += update_session(db, project, info)
             except (OSError, ValueError, UnicodeDecodeError) as exc:
                 failures.append({"session": info.session_id, "error": type(exc).__name__})
+                log_event("session_slice_index", "session_update_failed",
+                          project=project, session_id=info.session_id,
+                          client=info.client, error_type=type(exc).__name__,
+                          error=short_error(exc))
         eligible = {sid for sid, info in sessions.items()
                     if info.available and not (info.client == "codex" and info.files
                     and excluded_from_auto_intake(info.files[0]))}
@@ -173,8 +185,19 @@ def refresh(project: str) -> dict:
                 db.executemany("DELETE FROM fts WHERE rowid=?", ids)
                 db.execute("DELETE FROM docs WHERE session=?", (sid,))
                 db.execute("DELETE FROM state WHERE session=?", (sid,))
+    except BaseException as exc:
+        log_event("session_slice_index", "refresh_error", project=project,
+                  error_type=type(exc).__name__, error=short_error(exc),
+                  updated_messages=updated, failed_count=len(failures),
+                  duration_ms=round((time.perf_counter() - started) * 1000, 1))
+        raise
     finally:
         db.close()
+    log_event("session_slice_index", "refresh_ok", project=project,
+              updated_messages=updated, removed_sessions=len(obsolete),
+              failed_count=len(failures),
+              failed_session_ids=[row["session"] for row in failures[:20]],
+              duration_ms=round((time.perf_counter() - started) * 1000, 1))
     return {"updated_messages": updated, "removed_sessions": len(obsolete),
             "failed_sessions": failures}
 
@@ -183,24 +206,38 @@ def _reader(project: str) -> sqlite3.Connection:
     path = index_path(project)
     if not path.is_file():
         raise FileNotFoundError("session index unavailable")
-    uri = path.absolute().as_uri() + "?mode=ro"
+    uri = "file:" + quote(str(path), safe="/:") + "?mode=ro"
     return sqlite3.connect(uri, uri=True, timeout=2)
 
 
 def search(project: str, query: str, limit: int = 5) -> list[dict]:
+    started = time.perf_counter()
     if not 1 <= limit <= 10:
+        log_event("session_slice_index", "search_error", project=project,
+                  error_code="invalid_limit", limit=limit, error_type="ValueError")
         raise ValueError("invalid limit")
     terms = list(dict.fromkeys(
         term for term in jieba.cut_for_search(unicodedata.normalize("NFKC", query).casefold(), HMM=False)
         if len(term.strip()) >= 2 and (_CJK.search(term) or _ALNUM.search(term))
     ))
     if not terms:
+        log_event("session_slice_index", "search_ok", project=project, limit=limit,
+                  query_chars=len(query), terms_count=0, hits_count=0,
+                  duration_ms=round((time.perf_counter() - started) * 1000, 1))
         return []
     expression = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
-    with closing(_reader(project)) as db:
-        rows = db.execute("SELECT d.session,d.slice,d.ord,d.body,s.source_signature FROM fts f "
-                          "JOIN docs d ON d.docid=f.rowid JOIN state s ON s.session=d.session WHERE fts MATCH ? "
-                          "ORDER BY bm25(fts) LIMIT 200", (expression,)).fetchall()
+    try:
+        with closing(_reader(project)) as db:
+            rows = db.execute("SELECT d.session,d.slice,d.ord,d.body,s.source_signature FROM fts f "
+                              "JOIN docs d ON d.docid=f.rowid JOIN state s ON s.session=d.session WHERE fts MATCH ? "
+                              "ORDER BY bm25(fts) LIMIT 200", (expression,)).fetchall()
+    except (FileNotFoundError, sqlite3.Error) as exc:
+        log_event("session_slice_index", "search_error", project=project,
+                  error_code="session_index_unavailable", limit=limit,
+                  query_chars=len(query), terms_count=len(terms),
+                  error_type=type(exc).__name__, error=short_error(exc),
+                  duration_ms=round((time.perf_counter() - started) * 1000, 1))
+        raise
     result = []
     seen = set()
     for session, number, ordinal, body, signature in rows:
@@ -213,22 +250,50 @@ def search(project: str, query: str, limit: int = 5) -> list[dict]:
             seen.add(key)
         if len(result) == limit:
             break
+    log_event("session_slice_index", "search_ok", project=project, limit=limit,
+              query_chars=len(query), terms_count=len(terms), rows_scanned=len(rows),
+              hits_count=len(result),
+              duration_ms=round((time.perf_counter() - started) * 1000, 1))
     return result
 
 
 def read_slice(project: str, session: str, number: int) -> dict:
+    started = time.perf_counter()
     if number < 0:
+        log_event("session_slice_index", "read_slice_error", project=project,
+                  session_id=session, slice=number, error_code="invalid_slice",
+                  error_type="ValueError")
         raise ValueError("invalid slice")
-    with closing(_reader(project)) as db:
-        row = db.execute("SELECT source_signature FROM state WHERE session=?", (session,)).fetchone()
-        if row is None or not _current(row[0]):
-            raise LookupError("source unavailable or changed")
-        rows = db.execute("SELECT ord,role,body FROM docs WHERE session=? AND slice=? ORDER BY ord",
-                          (session, number)).fetchall()
+    try:
+        with closing(_reader(project)) as db:
+            row = db.execute("SELECT source_signature FROM state WHERE session=?", (session,)).fetchone()
+            if row is None or not _current(row[0]):
+                raise LookupError("source unavailable or changed")
+            rows = db.execute("SELECT ord,role,body FROM docs WHERE session=? AND slice=? ORDER BY ord",
+                              (session, number)).fetchall()
+    except (FileNotFoundError, sqlite3.Error) as exc:
+        log_event("session_slice_index", "read_slice_error", project=project,
+                  session_id=session, slice=number,
+                  error_code="session_index_unavailable", error_type=type(exc).__name__,
+                  error=short_error(exc))
+        raise
+    except LookupError as exc:
+        log_event("session_slice_index", "read_slice_error", project=project,
+                  session_id=session, slice=number, error_code="source_unavailable",
+                  error_type=type(exc).__name__, error=short_error(exc))
+        raise
     if not rows:
+        log_event("session_slice_index", "read_slice_error", project=project,
+                  session_id=session, slice=number, error_code="slice_not_found",
+                  error_type="LookupError")
         raise LookupError("slice not found")
+    estimated = sum(estimate_tokens(body) for _, _, body in rows)
+    log_event("session_slice_index", "read_slice_ok", project=project,
+              session_id=session, slice=number, message_count=len(rows),
+              estimated_tokens=estimated,
+              duration_ms=round((time.perf_counter() - started) * 1000, 1))
     return {"session_id": session, "slice": number,
-            "estimated_tokens": sum(estimate_tokens(body) for _, _, body in rows),
+            "estimated_tokens": estimated,
             "messages": [{"ordinal": ordinal, "role": role, "body": body}
                          for ordinal, role, body in rows]}
 

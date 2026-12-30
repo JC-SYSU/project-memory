@@ -107,6 +107,7 @@ struct LaunchPreferences:View{
     @State private var hideEmpty=(UserDefaults.standard.object(forKey:"library.hideEmpty") as? Bool) ?? true
     @State private var titleMode=TitleMode(rawValue:UserDefaults.standard.string(forKey:"library.titleMode") ?? "") ?? .lastUser
     @State private var glass=UserDefaults.standard.bool(forKey:"appearance.liquidGlass")
+    @State private var cite=UserDefaults.standard.bool(forKey:MessageOrigin.preference)
     @State private var family=UserDefaults.standard.string(forKey:"appearance.fontFamily") ?? ""
     private static let families=NSFontManager.shared.availableFontFamilies.filter{!$0.hasPrefix(".")}
         .sorted{$0.localizedStandardCompare($1) == .orderedAscending}
@@ -139,6 +140,9 @@ struct LaunchPreferences:View{
         }
         Divider()
         choice("会话页隐藏无会话项目",[false,true],$hideEmpty){$0 ? "开启":"关闭"}
+        choice("复制消息时附加引用头",[false,true],$cite){$0 ? "开启":"关闭"}
+            .onAppear{cite=UserDefaults.standard.bool(forKey:MessageOrigin.preference)}
+        Text("开启后，复制的 Markdown 会包含角色、客户端、会话 ID 和完整项目路径。导出文件不受影响。").font(face.caption).foregroundStyle(theme.faint)
         choice("会话名称",TitleMode.allCases,$titleMode){$0.rawValue}
         if titleMode == .palace {
             Text("保存后，新收录会话的可见正文将发送给记忆抽取 API 生成概括，可能产生费用。不补发历史会话；没有概括时显示首条消息。").font(face.caption).foregroundStyle(theme.faint)
@@ -154,6 +158,7 @@ struct LaunchPreferences:View{
         choice("Claude Code 默认终端",[nil]+TerminalChoice.allCases.map(Optional.some),$draft.terminal){$0?.rawValue ?? "询问"}
         HStack{Spacer();Button("取消"){dismiss()}.buttonStyle(PalaceAction()).keyboardShortcut(.cancelAction)
             Button("保存"){
+                UserDefaults.standard.set(cite,forKey:MessageOrigin.preference)
                 let d=UserDefaults.standard;d.set(hideEmpty,forKey:"library.hideEmpty");d.set(titleMode.rawValue,forKey:"library.titleMode");d.set(draft.client?.rawValue ?? "询问",forKey:"launch.client");d.set(draft.continueClient?.rawValue ?? "询问",forKey:"launch.continueClient");d.set(draft.mode?.rawValue ?? "询问",forKey:"launch.mode");d.set(draft.terminal?.rawValue ?? "询问",forKey:"launch.terminal");d.set(glass,forKey:"appearance.liquidGlass");d.set(family,forKey:"appearance.fontFamily");dismiss()
             }.buttonStyle(PalaceAction(tone:.primary)).keyboardShortcut(.defaultAction)
         }.padding(.top,6)
@@ -235,9 +240,9 @@ struct LaunchSheet:View{
             if needsClient {
                 HStack(spacing:10){ForEach(Harness.allCases){item in
                     Button{if target.session==nil{picks.client=item}else{picks.continueClient=item}} label:{
-                        VStack(spacing:5){Image(systemName:item == .claude ? "terminal":"chevron.left.forwardslash.chevron.right")
+                        VStack(spacing:5){Image(nsImage:NSImage(contentsOf:Bundle.main.url(forResource:item == .claude ? "Claude":"ChatGPT",withExtension:"jpg",subdirectory:"ClientIcons")!)!)
                             .resizable().scaledToFit().frame(width:36,height:36)
-                            .accessibilityHidden(true)
+                            .clipShape(RoundedRectangle(cornerRadius:8,style:.continuous)).accessibilityHidden(true)
                             Text(item.rawValue)}
                     }.buttonStyle(PalaceTile(selected:effectiveClient==item)).accessibilityAddTraits(effectiveClient==item ? .isSelected:[])
                 }}

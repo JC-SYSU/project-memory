@@ -1,4 +1,3 @@
-use crate::platform::MetadataExt;
 use crate::{
     locate,
     scan::{Receive, Row},
@@ -10,7 +9,7 @@ use std::{
     ffi::{c_char, c_void, CStr},
     fs,
     io::BufRead,
-
+    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -237,7 +236,7 @@ impl Scan {
                             Ok(Some((id, path, true))) => {
                                 excluded.insert((path, id, "codex"));
                             }
-                            Ok(Some((id, path, false))) if !id.is_empty() && Path::new(&path).is_absolute() => {
+                            Ok(Some((id, path, false))) if !id.is_empty() && path.starts_with('/') => {
                                 self.add(&mut g, path, id, "codex", f.clone())?
                             }
                             Err(Error::Cancelled) => return Err("cancelled".into()),
@@ -464,7 +463,7 @@ impl Scan {
     // Common create/append: one transcript, one transaction. For removals or
     // ambiguous segment ownership, fall back to the existing session-only reconciliation.
     fn changed(&self, home: &Path, paths: &[PathBuf], summarize: bool) -> R<bool> {
-        let mut cache = snapshot::open(&crate::platform::archive(home))?;
+        let mut cache = snapshot::open(&home.join("Library/Caches/local.memorypalace.reader"))?;
         let tx = cache.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let generation: i64 = tx.query_row("SELECT n+1 FROM epoch", [], |r| r.get(0))?;
         let mut events = Vec::new();
@@ -524,9 +523,9 @@ impl Scan {
         Ok(true)
     }
     fn run(&self, home: &Path, roots: &[PathBuf], summarize_new: bool) -> R<()> {
-        let dir = crate::platform::archive(home);
+        let dir = home.join("Library/Caches/local.memorypalace.reader");
         fs::create_dir_all(dir.parent().unwrap())?;
-        if let Err(e) = crate::platform::mkdir(&dir) {
+        if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&dir) {
             if !dir.is_dir() {
                 return Err(e.into());
             }

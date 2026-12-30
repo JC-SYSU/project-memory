@@ -21,20 +21,26 @@
   const stack=document.querySelector('main'), earlier=document.querySelector('#earlier');
   const mode=document.body.className, chat=mode==='chat', revision=Number(document.body.dataset.revision);
   const copyGlyph='<rect x="7" y="7" width="10" height="10" rx="2"/><path d="M4 12H3V5a2 2 0 0 1 2-2h7v1"/>';
-  function copyButton(markdown){
-    const button=document.createElement('button'), label='复制 Markdown';
-    button.type='button';button.className='bubble-copy';
+  const downloadGlyph='<path d="M10 2v10m-4-4 4 4 4-4M3 12v3a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-3"/>';
+  function actionButton(row,action){
+    const button=document.createElement('button'), download=action==='exportBubble';
+    const label=download?'导出 Markdown 到下载目录':'复制 Markdown', icon=download?downloadGlyph:copyGlyph;
+    button.type='button';button.className=download?'bubble-export':'bubble-copy';
     function paint(glyph,title){
       button.innerHTML='<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+glyph+'</svg>';
       button.title=title;button.setAttribute('aria-label',title);
     }
-    paint(copyGlyph,label);
+    paint(icon,label);
     let reset;
     button.onclick=async()=>{
       // Use the source, not rendered text: block fences, links and whitespace are part of the message.
-      const ok=await window.webkit.messageHandlers.copyBubble.postMessage({revision,body:markdown}).catch(()=>false);
-      paint(ok?'<path d="m4 10 4 4 8-8"/>':'<path d="M10 4v8m0 4h.01"/>',ok?'已复制 Markdown':'复制失败');
-      clearTimeout(reset);reset=setTimeout(()=>paint(copyGlyph,label),1400);
+      clearTimeout(reset);button.disabled=true;
+      const result=await window.webkit.messageHandlers[action].postMessage({revision,body:row.body,mine:!!row.mine}).catch(()=>false);
+      button.disabled=false;
+      const success=download?'已保存到下载目录：'+result:'已复制 Markdown';
+      const failure=download?'导出失败，请检查下载目录的写入权限':'复制失败';
+      paint(result?'<path d="m4 10 4 4 8-8"/>':'<path d="M10 4v8m0 4h.01"/>',result?success:failure);
+      reset=setTimeout(()=>paint(icon,label),result?1600:4500);
     };
     return button;
   }
@@ -42,10 +48,17 @@
     const item=document.createElement('section');
     item.className='entry '+(r.mine?'mine ':'')+(r.source?'source':'');
     if(r.label){const label=document.createElement('small');label.textContent=r.label;item.append(label)}
-    const body=document.createElement('div');body.className='md';body.innerHTML=md.render(r.body);
+    const body=document.createElement('div');body.className='md';
     if(chat || mode==='excerpt'){
-      const bubble=document.createElement('div');bubble.className='bubble';bubble.append(body,copyButton(r.body));item.append(bubble);
-    }else{item.append(body)}
+      const bubble=document.createElement('div');bubble.className='bubble';
+      const rail=document.createElement('div');rail.className='copy-rail';
+      rail.append(actionButton(r,'copyBubble'));
+      const content=document.createElement('div');content.className='message-content';
+      content.innerHTML=md.render(r.body);
+      const actions=document.createElement('div');actions.className='bubble-actions';
+      actions.append(actionButton(r,'copyBubble'),actionButton(r,'exportBubble'));
+      body.append(content,actions);bubble.append(body,rail);item.append(bubble);
+    }else{body.innerHTML=md.render(r.body);item.append(body)}
     return item;
   }
   let start=Number(document.body.dataset.start);

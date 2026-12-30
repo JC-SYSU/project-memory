@@ -38,7 +38,7 @@ enum ScrollProbe { static var hits=0, paints=0, phases=0 }
         for i in 0..<400 {
             let url=root.appendingPathComponent("项目-\(i)")
             try! FileManager.default.createDirectory(at:url,withIntermediateDirectories:true)
-            events.append(.project(Project(id:url.path,memories:i,latest:now-Double(i)*3600)))
+            events.append(.project(Project(id:url.path,latest:now-Double(i)*3600)))
         }
         let path=root.appendingPathComponent("项目-0").path
         for i in 0..<4000 {

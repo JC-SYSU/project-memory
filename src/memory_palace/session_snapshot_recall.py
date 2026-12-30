@@ -19,17 +19,18 @@ import sqlite3
 import time
 import unicodedata
 from pathlib import Path
+from urllib.parse import quote
 
 import jieba
 
-from .background import BACKGROUND_FLAGS
+from .diag_log import log_event, short_error
 from .project_paths import project_paths_for_cwd
 from .session_browser import Message
 from .session_export import estimate_tokens
 from .session_slice_index import _fingerprint, _segmented
 
 INDEX_NAME = "session-snapshot-recall-fts-v2.sqlite3"
-_INSTALLED_BACKEND = Path(__file__).resolve().parents[2] / "bin" / ("snapshot-backend.exe" if os.name == "nt" else "snapshot-backend")
+_INSTALLED_BACKEND = Path("/Applications/记忆宫殿.app/Contents/Helpers/SnapshotBackend")
 MESSAGE_CAP = 4_000
 READ_BUDGET = 8_000
 _SNAPSHOT_WAIT_SECONDS = 2.0
@@ -113,11 +114,15 @@ def _connect_writer(project: str, path: Path | None = None) -> sqlite3.Connectio
         CREATE TABLE IF NOT EXISTS messages(
             docid INTEGER PRIMARY KEY, session TEXT NOT NULL, client TEXT NOT NULL,
             ordinal INTEGER NOT NULL, role TEXT NOT NULL, timestamp TEXT NOT NULL,
-            body TEXT NOT NULL, digest TEXT NOT NULL, UNIQUE(session,ordinal));
+            body TEXT NOT NULL, digest TEXT NOT NULL,
+            source_path TEXT NOT NULL DEFAULT '', UNIQUE(session,ordinal));
         CREATE INDEX IF NOT EXISTS messages_address ON messages(session,ordinal,digest);
         CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(body, tokenize='unicode61');
         CREATE TABLE IF NOT EXISTS cache_meta(key TEXT PRIMARY KEY,value TEXT NOT NULL);
     """)
+    columns = {row[1] for row in db.execute("PRAGMA table_info(messages)")}
+    if "source_path" not in columns:
+        db.execute("ALTER TABLE messages ADD COLUMN source_path TEXT NOT NULL DEFAULT ''")
     return db
 
 
@@ -144,7 +149,61 @@ def _cap_view(text: str, cap: int = MESSAGE_CAP) -> str:
 
 
 def shared_path() -> Path:
-    return Path.home() / ".memory-palace-runtime/data/reader/snapshot-v1.sqlite"
+    return Path.home() / "Library/Caches/local.memorypalace.reader/snapshot-v1.sqlite"
+
+
+def _codex_thread_ids(project: str) -> set[str]:
+    """Codex threads whose current project is `project` (cwd or a project root)."""
+    state = Path.home() / ".codex/state_5.sqlite"
+    if not state.is_file():
+        return set()
+    target = os.path.realpath(project)
+    try:
+        with closing(sqlite3.connect(f"file:{state}?mode=ro", uri=True, timeout=1)) as db:
+            threads = db.execute("SELECT id,cwd,project_id FROM threads").fetchall()
+            roots: dict[str, list[str]] = {}
+            for project_id, path in db.execute("SELECT project_id,path FROM project_roots"):
+                roots.setdefault(project_id, []).append(path)
+    except sqlite3.Error:
+        return set()
+    ids = set()
+    for thread_id, cwd, project_id in threads:
+        candidates = [cwd, *roots.get(project_id, [])]
+        if any(path and os.path.realpath(path) == target for path in candidates):
+            ids.add(thread_id)
+    return ids
+
+
+def _migrated_codex_sources(project: str) -> dict[str, str]:
+    """session id -> shared snapshot path for Codex sessions migrated into `project`.
+
+    Codex keeps a session's original `session_meta.cwd`, so its snapshot stays
+    under the old project while the thread now belongs to the new one. Whole-
+    session recall in the new project must read those old-path rows too.
+    """
+    threads = _codex_thread_ids(project)
+    shared = shared_path()
+    if not threads or not shared.is_file():
+        return {}
+    try:
+        with closing(sqlite3.connect(f"file:{shared}?mode=ro", uri=True, timeout=1)) as db:
+            rows = db.execute(
+                "SELECT b.id,b.path,b.count,b.revision FROM bodies b "
+                "JOIN snapshot_status s USING(path,id,client) "
+                "WHERE b.client='codex' AND b.path<>? "
+                "AND s.state IN ('ready','missing','project_offline')",
+                (project,),
+            ).fetchall()
+    except sqlite3.Error:
+        return {}
+    best: dict[str, tuple[int, int, str]] = {}
+    for session, path, count, revision in rows:
+        if session not in threads:
+            continue
+        key = (count or 0, revision or 0, path)
+        if session not in best or key > best[session]:
+            best[session] = key
+    return {session: value[2] for session, value in best.items()}
 
 
 def _backend_path() -> Path | None:
@@ -156,16 +215,14 @@ def _backend_path() -> Path | None:
 
 def _read_refresh_ticket(project: str, binary: Path, timeout: float) -> dict:
     result = subprocess.run([str(binary), "refresh", str(Path.home()), project],
-                            creationflags=BACKGROUND_FLAGS,
-                            capture_output=True, encoding="utf-8", timeout=timeout, check=False)
+                            capture_output=True, text=True, timeout=timeout, check=False)
     try:
         ticket = json.loads(result.stdout) if result.returncode == 0 else None
     except ValueError as exc:
         raise SnapshotRecallError("snapshot_refresh_failed") from exc
     if (not isinstance(ticket, dict) or ticket.get("schema") != 1
             or ticket.get("project") != project
-            or not isinstance(ticket.get("database"), str)
-            or Path(ticket["database"]) != shared_path()
+            or ticket.get("database") != str(shared_path())
             or type(ticket.get("epoch")) is not int
             or ticket.get("status") not in ("ready", "deferred")):
         raise SnapshotRecallError("snapshot_refresh_failed")
@@ -212,11 +269,6 @@ def _pending_sources_changed(sources: list[tuple]) -> bool:
             return True
         except OSError as exc:
             raise SnapshotRecallError("snapshot_source_unreadable") from exc
-        if os.name == "nt":
-            birth = getattr(st, "st_birthtime_ns", st.st_ctime_ns)
-            if (st.st_mtime_ns, birth, st.st_size) != (mtime * 10**9 + mtime_ns, ctime * 10**9 + ctime_ns, size):
-                return True
-            continue
         if (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size) != (
             dev, ino, mtime * 10**9 + mtime_ns, ctime * 10**9 + ctime_ns, size
         ):
@@ -225,6 +277,25 @@ def _pending_sources_changed(sources: list[tuple]) -> bool:
 
 
 def _request_refresh(project: str, binary: Path) -> dict:
+    started = time.perf_counter()
+    try:
+        ticket = _request_refresh_ticket(project, binary)
+    except SnapshotRecallError as exc:
+        log_event("snapshot_recall", "refresh_error", project=project,
+                  error_code=str(exc)[:200], error_type=type(exc).__name__,
+                  error=short_error(exc),
+                  duration_ms=round((time.perf_counter() - started) * 1000, 1))
+        raise
+    failures = ticket.get("failures")
+    log_event("snapshot_recall", "refresh_ticket", project=project,
+              status=ticket.get("status"), epoch=ticket.get("epoch"),
+              updated_sessions=ticket.get("updated_sessions"),
+              failures_count=len(failures) if isinstance(failures, list) else 0,
+              duration_ms=round((time.perf_counter() - started) * 1000, 1))
+    return ticket
+
+
+def _request_refresh_ticket(project: str, binary: Path) -> dict:
     try:
         ticket = _read_refresh_ticket(project, binary, timeout=120)
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -261,22 +332,40 @@ def _timestamp(seconds: float) -> str:
     return datetime.fromtimestamp(seconds, timezone.utc).isoformat().replace("+00:00", "Z")
 
 
-def _sync_projection(db: sqlite3.Connection, project: str) -> int:
+def _sync_projection(db: sqlite3.Connection, project: str,
+                     migrated: dict[str, str] | None = None) -> int:
     """The local file is a disposable lexical index, never a source parser."""
-    updated = 0
-    present = set()
-    sessions = db.execute(
-        "SELECT b.id,b.client,b.revision,b.rules,b.count,b.manifest FROM archive.bodies b "
-        "JOIN archive.snapshot_status s USING(path,id,client) "
+    migrated = migrated or {}
+    candidates = db.execute(
+        "SELECT b.path,b.id,b.client,b.revision,b.rules,b.count,b.manifest,s.state "
+        "FROM archive.bodies b JOIN archive.snapshot_status s USING(path,id,client) "
         "WHERE b.path=? AND s.state IN ('ready','missing') "
         "ORDER BY b.id,(s.state='ready') DESC,(b.client='codex') DESC",
         (project,),
     ).fetchall()
-    for session, client, revision, rules, count, manifest in sessions:
-        if session in present:
-            continue  # A live transcript wins; for a client collision Codex has priority.
+    foreign = []
+    for session, path in migrated.items():
+        row = db.execute(
+            "SELECT b.path,b.id,b.client,b.revision,b.rules,b.count,b.manifest,s.state "
+            "FROM archive.bodies b JOIN archive.snapshot_status s USING(path,id,client) "
+            "WHERE b.path=? AND b.id=? AND b.client='codex' "
+            "AND s.state IN ('ready','missing','project_offline')",
+            (path, session),
+        ).fetchone()
+        if row is not None:
+            foreign.append(row)
+    chosen: dict[str, tuple[tuple, str, str, int, int, int, str]] = {}
+    for path, session, client, revision, rules, count, manifest, state in [*candidates, *foreign]:
+        rank = (state == "ready", client == "codex", count or 0, revision or 0)
+        prior = chosen.get(session)
+        if prior is None or rank > prior[0]:
+            chosen[session] = (rank, path, client, revision, rules, count, manifest)
+
+    updated = 0
+    present = set()
+    for session, (_, path, client, revision, rules, count, manifest) in chosen.items():
         present.add(session)
-        signature = json.dumps(["shared-rust-v1", client, revision, rules, manifest])
+        signature = json.dumps(["shared-rust-v1", client, revision, rules, manifest, path])
         prior = db.execute("SELECT source_signature FROM state WHERE session=?",
                            (session,)).fetchone()
         if prior and prior[0] == signature:
@@ -285,7 +374,7 @@ def _sync_projection(db: sqlite3.Connection, project: str) -> int:
                             "user" if user else "assistant", body)
                     for body, user, seconds, stamp in db.execute(
                         "SELECT body,user,time,stamp FROM archive.messages "
-                        "WHERE path=? AND id=? AND client=? ORDER BY ord", (project, session, client))]
+                        "WHERE path=? AND id=? AND client=? ORDER BY ord", (path, session, client))]
         if len(messages) != count:
             raise SnapshotRecallError("snapshot_incomplete_body")
         old = db.execute("SELECT docid FROM messages WHERE session=?", (session,)).fetchall()
@@ -294,10 +383,10 @@ def _sync_projection(db: sqlite3.Connection, project: str) -> int:
         for ordinal, message in enumerate(messages):
             view = _cap_view(message.text)
             row = db.execute(
-                "INSERT INTO messages(session,client,ordinal,role,timestamp,body,digest) "
-                "VALUES(?,?,?,?,?,?,?)",
+                "INSERT INTO messages(session,client,ordinal,role,timestamp,body,digest,source_path) "
+                "VALUES(?,?,?,?,?,?,?,?)",
                 (session, client, ordinal, message.role, message.timestamp, view,
-                 _message_digest(message.role, message.timestamp, message.text)),
+                 _message_digest(message.role, message.timestamp, message.text), path),
             )
             indexed = _segmented(view) + " " + " ".join(_object_terms(view))
             db.execute("INSERT INTO fts(rowid,body) VALUES(?,?)", (row.lastrowid, indexed))
@@ -316,18 +405,52 @@ def _sync_projection(db: sqlite3.Connection, project: str) -> int:
 
 @contextmanager
 def _snapshot_reader(project: str):
+    started = time.perf_counter()
     binary = _backend_path()
     if binary is None:
         # New MCP processes can start before the paired App is released.
+        log_event("snapshot_recall", "legacy_fallback", source="pre_cutover", project=project)
         from ._snapshot_recall_pre_cutover import reader
 
-        with reader(project) as view:
-            yield view
+        try:
+            with reader(project) as view:
+                yield view
+        except BaseException as exc:
+            log_event("snapshot_recall", "reader_error", source="pre_cutover", project=project,
+                      error_type=type(exc).__name__, error_code=str(exc)[:200],
+                      error=short_error(exc),
+                      duration_ms=round((time.perf_counter() - started) * 1000, 1))
+            raise
+        log_event("snapshot_recall", "reader_ok", source="pre_cutover", project=project,
+                  duration_ms=round((time.perf_counter() - started) * 1000, 1))
         return
+    # Codex sessions migrated into this project keep their snapshot under the
+    # old project path. Refresh those sources too, then this project last so
+    # the pinned epoch covers both.
+    migrated = _migrated_codex_sources(project)
+    if migrated:
+        log_event("snapshot_recall", "codex_migrated_branch", project=project,
+                  migrated_count=len(migrated),
+                  source_paths_count=len(set(migrated.values())))
+    for source_path in sorted(set(migrated.values())):
+        try:
+            _request_refresh(source_path, binary)
+        except SnapshotRecallError as exc:
+            log_event("snapshot_recall", "migrated_refresh_degraded", project=project,
+                      source_project=source_path, error_type=type(exc).__name__,
+                      error_code=str(exc)[:200])
+            pass  # Keep the stored rows readable when the old project is offline.
     ticket = _request_refresh(project, binary)
-    db = _connect_writer(project)
     try:
-        uri = shared_path().as_uri() + "?mode=ro"
+        db = _connect_writer(project)
+    except BaseException as exc:
+        log_event("snapshot_recall", "reader_error", source="rust", project=project,
+                  error_type=type(exc).__name__, error_code=str(exc)[:200],
+                  error=short_error(exc),
+                  duration_ms=round((time.perf_counter() - started) * 1000, 1))
+        raise
+    try:
+        uri = "file:" + quote(str(shared_path()), safe="/:@") + "?mode=ro"
         db.execute("ATTACH DATABASE ? AS archive", (uri,))
         # Pin the committed shared view for index synchronization AND body reads.
         # Concurrent Rust commits become visible on the next request.
@@ -347,12 +470,22 @@ def _snapshot_reader(project: str):
             if all(state in _RETRYABLE_REFRESH_STATES for (state,) in pending):
                 raise SnapshotNotReady("snapshot_not_ready")
             raise SnapshotRecallError("snapshot_refresh_failed")
-        updated = _sync_projection(db, project)
-        yield db, {"updated_messages": updated, "epoch": epoch,
-                   "status": ticket["status"], "updated_sessions": ticket["updated_sessions"]}
+        updated = _sync_projection(db, project, migrated)
+        report = {"updated_messages": updated, "epoch": epoch,
+                  "status": ticket["status"], "updated_sessions": ticket["updated_sessions"]}
+        log_event("snapshot_recall", "reader_ok", source="rust", project=project,
+                  updated_messages=updated, epoch=epoch, status=ticket["status"],
+                  updated_sessions=ticket["updated_sessions"],
+                  migrated_count=len(migrated),
+                  duration_ms=round((time.perf_counter() - started) * 1000, 1))
+        yield db, report
         db.commit()
-    except BaseException:
+    except BaseException as exc:
         db.rollback()
+        log_event("snapshot_recall", "reader_error", source="rust", project=project,
+                  error_type=type(exc).__name__, error_code=str(exc)[:200],
+                  error=short_error(exc),
+                  duration_ms=round((time.perf_counter() - started) * 1000, 1))
         raise
     finally:
         db.close()
@@ -442,7 +575,8 @@ def _read_row(db: sqlite3.Connection, hit: dict, offset: int = 0) -> dict:
         row = db.execute(
             "SELECT m.role,m.timestamp,a.body,m.digest FROM messages m "
             "JOIN archive.messages a ON a.id=m.session AND a.client=m.client AND a.ord=m.ordinal "
-            "AND a.path=(SELECT value FROM cache_meta WHERE key='project') "
+            "AND a.path=CASE WHEN m.source_path<>'' THEN m.source_path "
+            "ELSE (SELECT value FROM cache_meta WHERE key='project') END "
             "WHERE m.session=? AND m.ordinal=?", (hit["session"], hit["ordinal"]),
         ).fetchone()
     else:
@@ -470,11 +604,16 @@ def _read_row(db: sqlite3.Connection, hit: dict, offset: int = 0) -> dict:
 def recall(project: str, query: str, *, groups: list[str] | None = None,
            result_limit: int = 10) -> dict:
     """Search original query plus object terms, then read selected hits under 8k."""
+    started = time.perf_counter()
     if (not isinstance(query, str) or not query.strip()
             or type(result_limit) is not int or result_limit <= 0):
+        log_event("snapshot_recall", "recall_error", project=project,
+                  error_code="invalid_query", error_type="ValueError")
         raise ValueError("invalid_query")
     queries = groups or [query]
     if not queries or any(not isinstance(item, str) or not item.strip() for item in queries):
+        log_event("snapshot_recall", "recall_error", project=project,
+                  error_code="invalid_query", error_type="ValueError")
         raise ValueError("invalid_query")
     with _snapshot_reader(project) as (db, _):
         snapshot_digest = hashlib.sha256()
@@ -506,6 +645,11 @@ def recall(project: str, query: str, *, groups: list[str] | None = None,
                 continue
             messages.append(row)
             spent += charge
+        log_event("snapshot_recall", "recall_ok", project=project,
+                  query_groups_count=len(queries), returned_count=len(messages),
+                  candidate_count=len(candidates), total_matches=total_matches,
+                  estimated_tokens=spent, has_more=len(messages) < total_matches,
+                  duration_ms=round((time.perf_counter() - started) * 1000, 1))
         return {"query": query, "snapshot_id": snapshot_id,
                 "returned_count": len(messages), "candidate_count": len(candidates),
                 "total_matches": total_matches,
@@ -519,8 +663,12 @@ def read_message(project: str, address: str, offset: int) -> dict:
         session, ordinal, digest = address.rsplit(":", 2)
         hit = {"session": session, "ordinal": int(ordinal), "digest": digest}
     except (ValueError, AttributeError):
+        log_event("snapshot_recall", "read_message_error", project=project,
+                  error_code="invalid_address", error_type="ValueError")
         raise ValueError("invalid_address") from None
     if not session or len(digest) != 64:
+        log_event("snapshot_recall", "read_message_error", project=project,
+                  error_code="invalid_address", error_type="ValueError")
         raise ValueError("invalid_address")
     with _snapshot_reader(project) as (db, _):
         return _read_row(db, hit, offset)

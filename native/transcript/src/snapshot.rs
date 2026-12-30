@@ -1,6 +1,5 @@
 // One WAL transaction publishes a complete snapshot revision. Source loss
 // changes availability metadata while retaining the last committed body.
-use crate::platform::MetadataExt;
 use crate::{
     discover::readonly,
     locate::{self, codex_catalogue_meta, Files},
@@ -10,21 +9,20 @@ use crate::{
 use rusqlite::{params, Connection, OptionalExtension};
 use std::{
     fs::{self, File, OpenOptions},
-
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 pub(super) type R<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub(super) const NAME: &str = "snapshot-v1.sqlite";
-pub(super) const RULES: i64 = 4; // bump when visible-message admission or timestamp semantics change
+pub(super) const RULES: i64 = 6; // 6: compaction injection markers filtered
 pub(super) fn open(dir: &Path) -> R<Connection> {
     let file = dir.join(NAME);
-    let mut options = OpenOptions::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options.create(true).write(true).truncate(false).open(&file)?;
+    OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&file)?;
     let c = Connection::open(file)?;
     c.busy_timeout(std::time::Duration::from_secs(30))?;
     // Switching a brand-new DB to WAL can bypass SQLite's busy handler.
@@ -202,7 +200,7 @@ pub(super) fn body(
     // the same manifest that will be checked again after parsing.
     for file in files {
         match source_owner(file, client, cancel) {
-            Some((found_id, found_project, false)) if found_id == id && crate::platform::same_project(&found_project, p) => (),
+            Some((found_id, found_project, false)) if found_id == id && found_project == p => (),
             Some(_) => {
                 status(
                     c,
@@ -255,7 +253,7 @@ pub(super) fn body(
                     Ok(_) if files.iter().any(|f| segment(f) == segment(&path)) => (),
                     Ok(_) => match source_owner(&path, client, cancel) {
                         Some((other_id, other_project, false))
-                            if other_id == id && crate::platform::same_project(&other_project, p) =>
+                            if other_id == id && other_project == p =>
                         {
                             ()
                         }
@@ -419,7 +417,7 @@ pub(super) fn missing_status(
     } else if files.iter().all(|s| {
         fs::metadata(&s.0).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
             || source_owner(&s.0, client, cancel)
-                .is_some_and(|(other_id, cwd, _)| other_id != id || !crate::platform::same_project(&cwd,p))
+                .is_some_and(|(other_id, cwd, _)| other_id != id || cwd != p)
     }) {
         ("missing", Some("source_identity_changed"))
     } else {
@@ -459,7 +457,8 @@ pub(super) fn read(
             Error::Detail(e.to_string())
         }
     })?;
-    let db = crate::platform::archive(home)
+    let db = home
+        .join("Library/Caches/local.memorypalace.reader")
         .join(NAME);
     let mut c = readonly(&db, 30).map_err(|_| Error::Compat)?;
     let tx = c.transaction().map_err(|_| Error::Compat)?;
@@ -546,12 +545,9 @@ mod overlap_test {
     #[test]
     fn changed_read_preserves_prior_messages_until_retry() {
         let dir = std::env::temp_dir().join(format!(
-            "reader-overlap-{}-{}",
+            "reader-overlap-{}-{:?}",
             std::process::id(),
             SystemTime::now()
-                .duration_since(SystemTime::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
         ));
         fs::create_dir(&dir).unwrap();
         let file = dir.join("session.jsonl");
@@ -607,7 +603,8 @@ mod overlap_test {
 
 // Poll metadata only. Rebuilds still use the same transactional body() path.
 pub(super) fn poll(home: &Path) -> R<(i64, bool)> {
-    let db = crate::platform::archive(home)
+    let db = home
+        .join("Library/Caches/local.memorypalace.reader")
         .join(NAME);
     let mut c = readonly(&db, 1)?;
     let c = c.transaction()?;

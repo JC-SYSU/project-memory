@@ -1,8 +1,7 @@
 """Strip client-injected noise from visible user/assistant text.
 
 Used by the session browser on top of the carrier whitelist (Codex
-Normalizer / Claude Code transcript compiler).  The extraction Normalizer does
-not call this module; extraction input is unchanged.
+Normalizer / Claude Code transcript compiler).
 
 User text: drops whole injected messages (approval-review transcripts, Codex
 internal context), unwraps attachment wrappers to the typed request, and

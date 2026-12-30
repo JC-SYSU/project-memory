@@ -1,86 +1,113 @@
-# Install and verify Project Memory
+# 安装记忆宫殿
 
-[中文版](INSTALL.zh-CN.md) · [Architecture](docs/PROJECT_MAP.md) · [Compaction](docs/COMPACTION.md)
+本文说明如何从本仓库安装、验证和回退记忆宫殿的现役组件（整片召回 MCP、压缩快照、continue-session skill 与 macOS 阅读器）。旧的后台抽取链已退役，不在安装范围内。
 
-## Agent workflow
+## 平台与前置条件
 
-Detect the OS, clients and any previous installation. Keep existing checkouts intact. Use a new directory for [v2026.12.14.4](https://github.com/JC-SYSU/project-memory/releases/tag/v2026.12.14.4). On Windows or Linux extract the [headless source package](https://github.com/JC-SYSU/project-memory/releases/download/v2026.12.14.4/project-memory-core-v2026.12.14.4.zip) and check that the hidden Claude plugin manifest is present. GitHub's automatic source archives include the macOS reader. Another way to fetch only the core files is a filtered Git checkout.
+- **macOS / Linux**。Windows 暂不支持：旧公开树的 Windows 专有安装代码（`cc_windows_entry.py`、PowerShell 分支等）未迁入本仓库，将另行保存。
+- **Python 3.11+**，带 `venv`、`pip` 与 SQLite FTS5。
+- **稳定版 Rust 与 Cargo**（<https://rustup.rs/>），以及 C 编译器。首次构建会下载 PyPI 与 Cargo 依赖。
+- **macOS 阅读器（可选）**：需要 macOS 15+、Xcode（首次打开完成引导，`xcrun --find actool` 可用）以及本机签名身份 `Memory Palace Local Signing` 与 `apps/MemoryPalaceReader/signing-certificate.pem`。缺少签名身份时用 `--no-app` 跳过；无界面安装同样使用 `--no-app`。
+
+安装器只使用当前账户的默认客户端目录（`~/.codex`、`~/.claude`、`~/.local`）。若设置了 `CODEX_HOME` 或 `CLAUDE_CONFIG_DIR` 且不指向默认目录，安装会停止。
+
+## 安装流程
 
 ```sh
-git clone --depth 1 --branch v2026.12.14.4 --filter=blob:none --no-checkout https://github.com/JC-SYSU/project-memory.git
-cd project-memory
-git sparse-checkout init --cone
-git sparse-checkout set src scripts native cc-integration skills prompts templates tests tools docs
-git checkout --detach v2026.12.14.4
-git describe --tags --exact-match
+python3 scripts/install.py                      # 只预览：不改任何文件
+python3 scripts/install.py --apply              # 按预览结果安装
+python3 scripts/install.py --check              # 检查安装、配置、客户端验证状态
 ```
 
-For the complete macOS version use `git clone --depth 1 --branch v2026.12.14.4 https://github.com/JC-SYSU/project-memory.git` and enter the checkout. Run the preview, explain the affected paths, the change to compaction and possible provider charges. Apply with the user's authorization. Walk the user through each pending action one at a time. Before asking them to restart, give them the checkout path and the next check command. Resume with checks after restart. Report automatic checks, manual outcomes and outstanding work separately.
+常用选项：
 
-## Requirements
+- `--client auto|codex|claude|both`：默认自动检测 PATH 与 macOS 桌面 App。
+- `--no-app`：跳过 记忆宫殿.app 的构建与链接；`--no-skill`：不链接 continue-session；`--no-route-hook`：不安装 Claude Code 会话读取路由 hook。
+- `--check-access`：只读预检运行目录权限与可用性。
+- `--defer-claude-receipt`：仅与 `--check` 连用，明确暂缓 Claude Code 实际压缩回执检查。
 
-Use the current account and default Codex and Claude user directories. Check `python3 --version`, `cargo --version` and `rustc --version`. Use Python 3.11–3.14 with venv, pip and SQLite FTS5, stable [Rust](https://rustup.rs/) and a C compiler. PyPI and Cargo dependencies are downloaded on first build.
+后续重装、升级保持相同选项。
 
-On Windows use PowerShell and replace `python3` below with `py -3`. Use local NTFS in a private profile. Open Visual Studio Installer → Build Tools → Modify → Desktop development with C++. Include MSVC and a Windows SDK, then install the MSVC Rust toolchain. A 1314 error indicates missing link permission. Open Settings, search for Developer Mode and review whether to enable it, then retry. Ask the administrator on managed machines. Run the installer as the ordinary user.
+### 安装器做什么
 
-The full reader build needs macOS 15+ and Xcode with support for the .icon format. Launch Xcode once to install its components, then verify `xcrun --find actool`. For a headless installation on macOS, use `--no-app` on both preview and apply.
+1. 把白名单内的源码复制到 `~/.memory-palace-runtime/releases/<id>`（`src/memory_palace/` 与顶层兼容壳、`native/transcript/`、`integrations/claude-code/`、`skills/`、`templates/`、`scripts/`、文档等；不含 `docs/archive/`、`tools-archive/`、本地状态）。
+2. 在 release 内创建独立 venv，按 `pyproject.toml` 声明的运行时依赖安装（另装安装器自用的 `tomlkit`），并用 `.pth` 让 `python -m memory_palace.*` 解析到 release 的 `src/`。
+3. 构建 Rust 组件：
+   - `native/transcript/`：`snapshot-backend`，以及 Codex 的 `codex-session-snapshot-compact-hook`；
+   - `integrations/claude-code/session-snapshot-compact/native/`：`claude-session-snapshot-compact`；
+   - 可选 App：调用 `apps/MemoryPalaceReader/build.sh --build-only`（临时 `BUILD_DIR`，路径指向 `native/transcript`）并校验签名。
+4. 生成安装派生文件：Claude Code MCP wrapper（先 `cd "$CLAUDE_PROJECT_DIR"`，再 `exec` release 的 venv Python 运行 `-m memory_palace.recall_mcp_server`）；Claude Code 提醒 hook 的安装副本（把提醒脚本里写死的开发树路径改为 `${HOME}/.claude/memory-palace/...`，不改源码）。
+5. 在临时 HOME 中运行隔离冒烟：合成 Codex 会话 → Rust 快照 → MCP 召回/会话列表/Markdown 导出读回 → Codex 压缩 hook 与 Claude Code 压缩 builder。
+6. 写入软链与配置（见下），并在 `~/.memory-palace-runtime/backups/` 保存事务日志与配置备份。
 
-## Install
+### 写入的软链
+
+| 软链 | 目标（release 内） |
+|---|---|
+| `~/.codex/memory-palace`、`~/.claude/memory-palace` | release 根目录（供客户端命令稳定遍历） |
+| `~/.codex/hooks/bin/codex-session-snapshot-compact-hook` | `bin/codex-session-snapshot-compact-hook` |
+| `~/.claude/hooks/bin/claude-session-snapshot-compact` | `bin/claude-session-snapshot-compact` |
+| `~/.claude/hooks/palace-session-reminder.sh` | `generated/palace-session-reminder.sh` |
+| `~/.claude/hooks/route-session-read.sh`（可选） | `integrations/claude-code/hooks/route-session-read.sh` |
+| `~/.claude/skills/session-snapshot-compact` | `integrations/claude-code/session-snapshot-compact` |
+| `~/.codex/skills/continue-session`、`~/.claude/skills/continue-session`（若两个 skills 目录是同一个物理目录则只建一份） | `skills/continue-session` |
+| `~/.local/bin/cc-memory-palace-recall` | `bin/cc-memory-palace-recall` |
+| `~/Applications/记忆宫殿.app`（仅 macOS 且未 `--no-app`） | release 内的 `记忆宫殿.app` |
+
+### 合并的客户端配置
+
+- `~/.codex/hooks.json`：`UserPromptSubmit`（`<release python> -X utf8 -B -m memory_palace.codex_recall_hook`，5s）与 `SessionStart`（匹配 `^compact$`，`~/.codex/hooks/bin/codex-session-snapshot-compact-hook`，30s，`additionalContextLimit: 0`）。不会写入 `PreCompact` / `SessionEnd` 抽取 hook，也不会启用已退役的 `token_budget`。
+- `~/.codex/config.toml`：合并 `[mcp_servers.memory_palace_recall]`，保留原注释与其它配置；服务环境含 `MEMORY_RECALL_BRANCH=snapshot` 与 `MEMORY_SNAPSHOT_BACKEND=~/.codex/memory-palace/bin/snapshot-backend`。
+- `~/.claude/settings.json`：`SessionStart`（提醒 hook）与可选的 `PreToolUse`（匹配 `Bash|Read|Grep|Glob`，路由 hook）。
+- `~/.claude.json`：合并 `mcpServers.memory-palace-recall`（命令为 `~/.local/bin/cc-memory-palace-recall`）。
+
+已有普通文件或指向别处的软链不会被覆盖；已有不同的同名宫殿 hook 或不同的 MCP 注册会停止安装并提示核对。示例模板见 `templates/codex/` 与 `templates/claude/`。
+
+## 启用客户端
+
+1. Codex：打开 `/hooks`（或桌面设置 → Hooks），核对并信任 `UserPromptSubmit` 与 `SessionStart`，然后运行：
+
+   ```sh
+   python3 scripts/install.py --activate-codex
+   ```
+
+   该命令通过 Codex app-server 读取客户端自己的 hooks 状态，确认受信后才在 `installed.json` 记 `activated`。随后完整重启客户端。
+2. Claude Code：新开会话，在 `/mcp` 确认 `memory-palace-recall` 已连接；在 `/plugin` 确认 `session-snapshot-compact` 已载入（可用 `claude plugin validate ~/.claude/skills/session-snapshot-compact` 排查）。
+3. macOS 阅读器：`~/Applications/记忆宫殿.app`。可选用，无界面组件不依赖它。
+
+## 验证
 
 ```sh
-python3 scripts/install.py
-python3 scripts/install.py --apply
 python3 scripts/install.py --check
 ```
 
-Clients are detected via PATH and known macOS desktop bundles. Specify `--client codex`, `--client claude` or `--client both` when needed. `--no-skill` skips continue-session and `--no-route-hook` skips the Claude session reading router. Keep the same options on subsequent installs. The installer copies selected sources to `~/.memory-palace-runtime/releases/<id>`, creates a private venv, builds the native components, and runs an isolated smoke test before registering links, hooks and MCP. The source checkout is retained.
+`--check` 检查软链、注册一致性、二进制、签名（若安装 App），并重跑隔离冒烟；随后按需报告待操作项（Codex hooks 信任、激活记录、Claude mod 清单校验、本版安装后的压缩回执）。返回码：0 全部通过，2 仍有待人工完成的步骤，1 错误。
 
-Exit 0 from apply means installation completed. A check returns 0 when its automated gates pass, 2 for pending steps and 1 for errors. Check with the user before running paid probes or processing historical sessions.
+客户端内另做一次真实验证：在新会话发送随机标记，执行 `/compact`，再问标记；在另一个新会话用 `memory_recall`（四组同方向关键词）、`memory_list_sessions`、`memory_read_session` 验证召回与导出。
 
-## Windows upgrade from v2026.12.14.3
+运行期数据位置（均为用户目录下的既有约定）：
 
-Follow the same upgrade steps below. This build starts runtime refresh, worker and health processes without a console. Restart clients and reconnect MCP after upgrading. Check for window flashes and focus changes during prompts, recall, reading, handoff, compaction and exit. Client launchers and interactive terminals remain under their own control.
+- 共享快照库：`~/Library/Caches/local.memorypalace.reader/snapshot-v1.sqlite`
+- Codex 快照与回执：`~/.codex/session-snapshots/`
+- Claude Code 快照与回执：`~/.claude/session-snapshots/`
+- 临时导出与诊断：默认 `/tmp/memory-palace-sessions/`、`/tmp/memory-palace-logs/`（可分别用 `MEMORY_PALACE_EXPORT_DIR`、`MEMORY_PALACE_DIAG_DIR` 覆盖）
 
-## Windows upgrade from v2026.12.14.2
+## 升级与回退
 
-Use an ordinary PowerShell window under the account running the clients. In the new package run `py -3 scripts/install.py --check-access`, then preview with `py -3 scripts/install.py --client both --no-app` or your original options. After approval, back up your settings, stop active writers and apply with the same options and `--apply`. Retain your current extraction and activation choices. Run `--check` or, if explicitly deferring the live Claude receipt, `--check --defer-claude-receipt`.
+- 升级：从新检出目录按原选项重新预览并 `--apply`。release 目录按内容寻址，客户端命令指向稳定路径（`~/.codex/memory-palace`、钩子与 wrapper），升级只切换软链与配置，不动旧 release。
+- 回退：退出客户端后对每次事务运行一次
 
-Restart the clients and confirm that the MCP tool list includes `memory_read_session_page` and the linked skill has been updated. Use an innocuous test session with a random marker, a decision and a numbered task. In a fresh session in that project give only the original ID. Verify the skill obtains an export ID and reads consecutive pages from offset zero through the final page. Require `complete=true`, `next_offset=null` and a final offset equal to the document length. Verify the first timestamp and the details against the original. Record file access separately. A successful installer read does not establish the client's filesystem access. No workspace copy or ACL change is needed.
+  ```sh
+  python3 scripts/install.py --rollback
+  ```
 
-## Windows upgrade from v2026.12.14.1
+  安装器按 `~/.memory-palace-runtime/backups/<journal>/changes.json` 逆序恢复注册，只撤销本事务写入的条目，保留客户端期间新增的状态；保留所有 release、备份与用户数据。若客户端修改了本事务写入的条目，回退会停止并要求人工核对备份。
+- 首次在已有手工配置的机器上切换时（例如本机旧配置仍指向仓库兼容壳或手工软链），需先备份并移开旧软链/旧 hook 条目，再用同一选项预览；冲突时安装器只提示，不会覆盖。
 
-Open a normal PowerShell window under the account that runs the clients. Extract the new core package to a fresh private directory. Run `py -3 scripts/install.py --check-access` there. This checks the actual runtime without writing. If the original export folder denies access, new exports can use `data/exports-local` within the same private runtime. Original exports and ACLs stay intact. An older installed version still uses its original directory until the upgrade. Never replace the shared database or remove WAL or SHM files manually.
+## 当前限制与 TODO
 
-Preview with `py -3 scripts/install.py --client both --no-app` or the original client options. Resolve reported failures first. Keep your activation state, reviewed commands, backups, and extraction preferences. After approval and once writers are stopped, apply with the same options and `--apply`. Use `--check` to verify the installed version. These steps use disposable file probes and synthetic MCP sessions. Restart the clients. Test `memory_list_sessions`, `memory_read_session`, and `continue-session` using a new harmless marker, then retest search and compaction.
-
-If the user explicitly defers live Claude compaction, run `py -3 scripts/install.py --check --defer-claude-receipt`. This flags a missing Claude receipt as untested for this invocation only. Other checks remain active. A normal check still reports missing receipts as pending.
-
-## Continue an existing Windows installation from v2026.12.14
-
-Use the new core package in a separate directory as the same ordinary user. Keep the old runtime, project data and backups. For the default two-client setup preview with `py -3 scripts/install.py --client both --no-app`. If you added the PowerShell call operator `& ` to the four original commands, leave it in place. Run the access check described above. Verify trust in Codex. If command text and activation are unchanged, no new activation is needed.
-
-For four unmodified legacy commands, confirm the client uses PowerShell. Pause compaction if already active. Inspect the last journal against the previous state. Only if that transaction solely activated compaction on the same release, close the client and obtain approval to roll back that single activation before upgrading. Stop on unknown changes. Re-preview after rollback. Review and trust changed commands before activation. Do not use the PowerShell prefix for a cmd.exe client.
-
-After preview and approval, back up client configurations, stop writers and run `py -3 scripts/install.py --client both --no-app --apply` followed by `py -3 scripts/install.py --check`. Use the original options for other setups. A synthetic PowerShell test exercises all four commands. The current account needs read and write access to `data/codex-snapshots` and append access to its log. On failure review the effective permissions of that account only. The installer leaves existing ACLs intact. Restart and test a new marker. Old receipts do not count. A missing client receipt can leave exit status 2. Preserve any existing extraction pause. A saved `PROJECT_MEMORY_MODEL_PAUSED` value alone cannot prevent an old process with active credentials from sending work. Keep manual backups outside the runtime on first installation.
-
-## Activate each client
-
-1. In Codex open `/hooks` or desktop Settings → Hooks. Review and enable the memory-palace entries for PreCompact, SessionEnd, UserPromptSubmit and SessionStart. Run `python3 scripts/install.py --activate-codex` after trust review. It checks the app server's own hook status before enabling the experimental token budget feature. Completely restart the client. Confirm `memory_palace_recall` in `codex mcp list` and allow the recall tool in the client. If trust verification fails, check the selected runtime and organizational policy. Leave trust records under client control.
-2. Open a fresh Claude Code session. Check `/mcp` or `claude mcp get memory-palace-recall` for connectivity. Review `session-snapshot-compact` under `/plugin`. Run `claude plugin validate cc-integration/session-snapshot-compact` to troubleshoot. Use a version supporting directory plugins and session.compact. Managed policy may limit mods. Windows hooks use PowerShell, and the reminder, MCP and router run through Python.
-3. On macOS open Finder → Go → Go to Folder → `~/Applications`. Launch 淘记记. The build uses a local signature. Check the project list and open a session. Grant only needed folder access. The app is optional and the headless backend works independently.
-
-## Extraction and data
-
-Local snapshot search works before model setup. Extraction sends windows of conversation text to an external provider and can incur charges. Existing process settings may enable it immediately. An active worker can process previously queued items. Reader title generation also sends conversation text when requested.
-
-Have the user run `python3 scripts/setup_env.py` privately in their own terminal. Enter YES, an HTTPS API root such as `https://api.example.org/v1`, a model supporting Chat Completions with forced tool calls, reasoning effort, then the hidden API key. The wizard stores the settings together in Keychain, Credential Manager or Secret Service. Alternatively supply `PROJECT_MEMORY_BASE_URL`, `PROJECT_MEMORY_API_KEY`, `PROJECT_MEMORY_MODEL` and `PROJECT_MEMORY_REASONING_EFFORT` to every client process, then use `python3 scripts/setup_env.py --use-environment`. Keep credentials out of chats and command arguments. Restart clients and preview `memory_upstream_check`. Obtain separate approval for `confirm=true`.
-
-## Verify and maintain
-
-In a normal test project send a unique marker. Check `memory_health`, `memory_list_sessions` and a clean `memory_read_session` export, then test the continue-session skill. Use `memory_recall` with four related keyword groups from a new session in the same project. Check the returned text and message address. For compaction, send a new marker, run `/compact`, ask for the marker, and check for a fresh receipt. Test automatic compaction separately on a long task. Rerun `--check`. This command verifies synthetic MCP calls and component behavior. Verify the actual client's response and provider connection independently.
-
-Use the installed venv for optional historical intake. Preview with `scripts/backfill_codex.py` or `cc-integration/cc_backfill_driver.py --dry-run`. Show the estimated scope and cost risks. Only after consent use `--apply` instead of dry run.
-
-For upgrades, let the old worker finish, close the old reader and stop clients writing to configuration. Run preview and apply with the same options from the new directory. If a legacy directory, skill, hook or MCP conflicts, check for edits and shared symlinks. List affected paths and registration names and get approval. Save private copies of affected configuration files and link targets. Rename only confirmed conflicting directories and remove only verified legacy entries with JSON/TOML-aware tools. Keep unrelated settings and project stores. Retire old token_budget and its hook together. Keep legacy caches until missing-source archives have been accounted for. The new shared database rebuilds from available session sources. Rerun preview before applying. After rolling back any new transactions, restore manual migration changes separately from your private backup.
-
-To roll back, exit clients and the reader. Run `python3 scripts/install.py --rollback` once per transaction, including a separate activation if used. Inspect `~/.memory-palace-runtime/backups` when later edits conflict. The installer preserves releases, data, backups and system credentials. Keep backups private. For build failures check compiler, virtual environment, dependency access and the failed release directory. For missing links use `installed.json` and the project map to check expected paths.
+- **Windows**：未移植，明确拒绝；旧 Windows 专有脚本另行保存。
+- **旧公开安装脚本未移植**：`install_codex.py` / `install_claude.py`（旧布局与抽取 hook 绑定，且旧树已标记停用）、`setup_env.py` / `test_connection.py`（抽取模型配置与连通性）、`backfill_codex.py`（历史抽取入队）均不迁入。
+- **App 构建**依赖本机签名身份与 `signing-certificate.pem`；无人值守安装或跨机器分发需要另行提供签名发布资产。
+- **未在真机执行正式切换**：本阶段只做了临时 HOME 的隔离安装、重复安装、检查与回退验证；本机现有运行目录与配置未改动。
+- **发布树生成脚本 `scripts/release.py`** 与 CI 工作流尚未建立；`pmp` 的整理与替换由后续阶段处理。

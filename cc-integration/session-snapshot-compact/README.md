@@ -1,3 +1,0 @@
-# Claude Code session-snapshot-compact
-
-The installer builds native/Cargo.toml and links the mod into the skills directory. The plugin contains a JS event bridge and uses the shared installation's executable through ~/.claude/memory-palace/bin/. See [compaction and receipts](../../docs/COMPACTION.md) and [installation](../../INSTALL.md). Snapshots are deshelled: only user and assistant text is kept; tool calls and results are dropped. The engine passes only the delta on a repeated compaction, so the builder chains the newest stored snapshot in as the history prefix. Snapshot files still contain conversation text; keep those files private.

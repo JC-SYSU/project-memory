@@ -1,27 +1,35 @@
+# Build artifacts
+/target/
+**/target/
+/build/
+**/build/
+/baseline/
+/memory/
+/reports/
+.venv/
+
+# Python and tooling caches
 __pycache__/
 *.py[cod]
 .pytest_cache/
-.DS_Store
+.ruff_cache/
+.serena/
 
-# 本地数据（示例/导出目录与运行时产物）
+# Local state and data (project databases, captures, exports, credentials)
+**/.memory-palace/
 imports/
+logs/
+state/
 *.sqlite
 *.sqlite3
 *.jsonl
 *.csv
-.env
-logs/
-state/
-# Release builds and per-user installation state
-**/target/
-**/build/
-.venv/
-.memory-palace/
-*.sqlite*
-*.bak-*
 *.zst
+*.backup
+*.bak-*
 *.pem
 *.p12
-.ruff_cache/
-# Store artwork from private builds is not part of the public reader.
-/apps/MemoryPalaceReader/ClientIcons/
+.env
+
+apps/MemoryPalaceReader/signing-certificate.pem
+.DS_Store

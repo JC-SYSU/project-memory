@@ -1,10 +1,14 @@
 """Export one session's clean conversation to a temp file and size it.
 
-The metadata response omits the body. The server can serve bounded pages
-from the same rendered text without granting clients access to the export path.
+The MCP tool returns only this module's metadata and file path; the agent
+then reads the file itself.  This keeps the tool result small enough for every
+client's output limit (Claude Code persists >25k-token results to disk, Codex
+truncates tool output to ~10k tokens), whatever the session size.
 
-Exports live in the per-user runtime and are swept on later exports.
-On Windows confidentiality depends on the ACL inherited from the user profile.
+Files live in ``/tmp/memory-palace-sessions/`` (``tempfile.gettempdir()`` on
+non-macOS).  macOS ``tmp_cleaner`` removes stale ``/tmp`` content; this module
+also deletes its own exports older than ``_TTL_SECONDS`` on new writes, so
+cleanup never depends on the OS alone.
 
 Token counts are estimates (no tokenizer dependency): CJK characters x 0.72 +
 other characters / 2.5, fitted against o200k on local sessions (median error
@@ -15,11 +19,17 @@ from __future__ import annotations
 
 import os
 import re
+import stat
+import sys
 import tempfile
 import time
-from dataclasses import dataclass, field
-from pathlib import Path
+from collections import OrderedDict
+from dataclasses import dataclass
+from threading import Lock
 
+from .diag_log import log_event, short_error
+from .fork_registry import load_fork_edge
+from .project_paths import project_paths_for_cwd
 from .session_browser import (
     Message,
     SessionBrowserError,
@@ -34,6 +44,7 @@ __all__ = [
     "FULL_READ_TOKEN_THRESHOLD",
     "CHUNK_TARGET_TOKENS",
     "SessionExport",
+    "SessionExporter",
     "estimate_tokens",
     "export_session",
     "export_directory",
@@ -52,15 +63,14 @@ def estimate_tokens(text: str) -> int:
 
 
 def export_directory() -> str:
-    if os.name != "nt":
-        return os.path.expanduser("~/.memory-palace-runtime/data/exports")
-    from .windows_access import export_target, ordinary
-
-    base = Path.home().resolve() / ".memory-palace-runtime"
-    for folder in (base, base / "data"):
-        if not ordinary(folder, directory=True):
-            folder.mkdir(mode=0o700, exist_ok=True)
-    return str(export_target(base / "data", create=True))
+    override = os.environ.get("MEMORY_PALACE_EXPORT_DIR", "").strip()
+    if override:
+        log_event("session_export", "export_dir_resolved", source="env", directory=override)
+        return override
+    base = "/tmp" if sys.platform == "darwin" and os.path.isdir("/tmp") else tempfile.gettempdir()
+    directory = os.path.join(base, "memory-palace-sessions")
+    log_event("session_export", "export_dir_resolved", source="default", directory=directory)
+    return directory
 
 
 @dataclass(slots=True)
@@ -70,8 +80,6 @@ class SessionExport:
     estimated_tokens: int
     exceeds_threshold: bool
     chunks: list[dict]  # [{"index", "first_line", "last_line", "estimated_tokens"}], empty when small
-    markdown: str = field(repr=False)
-    chunk_ranges: tuple[tuple[int, int], ...] = field(repr=False)
 
     def as_dict(self) -> dict:
         return {
@@ -135,8 +143,13 @@ def _chunks(messages: list[Message], starts: list[int], total_lines: int) -> lis
 def _sweep(directory: str, now: float) -> None:
     try:
         names = os.listdir(directory)
-    except OSError:
+    except OSError as exc:
+        log_event("session_export", "sweep_error", directory=directory,
+                  error_type=type(exc).__name__, errno=getattr(exc, "errno", None),
+                  error=short_error(exc))
         return
+    removed = 0
+    errors = 0
     for name in names:
         if not name.startswith("session-") or not name.endswith(".md"):
             continue
@@ -144,62 +157,145 @@ def _sweep(directory: str, now: float) -> None:
         try:
             if now - os.path.getmtime(path) > _TTL_SECONDS:
                 os.unlink(path)
+                removed += 1
         except OSError:
-            pass
+            errors += 1
+    log_event("session_export", "sweep", directory=directory, scanned=len(names),
+              removed_count=removed, error_count=errors)
+
+
+def _stamp(path: str) -> tuple | None:
+    try:
+        meta = os.stat(path, follow_symlinks=False)
+    except OSError:
+        return None
+    if not stat.S_ISREG(meta.st_mode):
+        return None
+    return (path, meta.st_dev, meta.st_ino, meta.st_size, meta.st_mtime_ns, meta.st_ctime_ns)
+
+
+def _source_version(project: str, info: SessionInfo) -> tuple | None:
+    files = tuple(_stamp(path) for path in info.files)
+    if not files or None in files:
+        return None
+    # A Codex edit can change the visible parent without touching its rollout.
+    edge = None
+    if info.client == "codex":
+        edge = load_fork_edge(project_paths_for_cwd(project).state_directory, info.session_id)
+    return files, edge
+
+
+@dataclass(frozen=True)
+class _ExportEntry:
+    source: tuple
+    output: tuple
+    result: SessionExport
+    created_at: float
+
+
+class SessionExporter:
+    """Reuse only verified paths and metadata, never infer what an agent read."""
+
+    def __init__(self) -> None:
+        self._entries: OrderedDict[tuple[str, str, str], _ExportEntry] = OrderedDict()
+        self._lock = Lock()
+
+    def export(self, project: str, session_id: str) -> SessionExport:
+        started = time.perf_counter()
+        # Serialize simultaneous aliases (a full ID and a prefix) in this server.
+        with self._lock:
+            try:
+                return self._export_locked(project, session_id)
+            except BaseException as exc:
+                log_event("session_export", "export_failed", project=project,
+                          session_id=session_id, error_type=type(exc).__name__,
+                          error_code=str(exc)[:200] if isinstance(exc, SessionBrowserError) else None,
+                          error=short_error(exc),
+                          duration_ms=round((time.perf_counter() - started) * 1000, 1))
+                raise
+
+    def _export_locked(self, project: str, session_id: str) -> SessionExport:
+        # Resolve afresh: a prefix may have become ambiguous or a source gone.
+        info = _resolve(_collect(project), session_id)
+        if not info.available:
+            raise SessionBrowserError("session_unavailable")
+        key = (project, info.client, info.session_id)
+        before = _source_version(project, info)
+        directory = export_directory()
+        now = time.time()
+        entry = self._entries.pop(key, None)
+        if (entry is not None and before == entry.source
+                and now - entry.created_at < _TTL_SECONDS
+                and os.path.dirname(entry.result.path) == directory
+                and _stamp(entry.result.path) == entry.output):
+            self._entries[key] = entry
+            log_event("session_export", "export_reused", project=project,
+                      session_id=info.session_id, client=info.client,
+                      path=entry.result.path)
+            return entry.result
+
+        result = _write_export(project, info, directory, now)
+        output = _stamp(result.path)
+        if before is not None and output is not None and before == _source_version(project, info):
+            self._entries[key] = _ExportEntry(before, output, result, now)
+            if len(self._entries) > 16:
+                self._entries.popitem(last=False)
+        return result
 
 
 def export_session(project: str, session_id: str) -> SessionExport:
-    """Write the clean conversation to a temp file and return its size facts."""
-    info = _resolve(_collect(project), session_id)
-    if not info.available:
-        raise SessionBrowserError("session_unavailable")
+    """Standalone callers have no shared MCP lifetime."""
+    return SessionExporter().export(project, session_id)
+
+
+def _write_export(project: str, info: SessionInfo, directory: str, now: float) -> SessionExport:
+    started = time.perf_counter()
     try:
-        messages = _load_messages(info.client, info.files, project=project, session_id=info.session_id)
-    except (OSError, ValueError, UnicodeDecodeError):
+        messages = _load_messages(
+            info.client, info.files, project=project, session_id=info.session_id
+        )
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        log_event("session_export", "export_failed", project=project,
+                  session_id=info.session_id, client=info.client,
+                  error_type=type(exc).__name__, error_code="session_unavailable",
+                  error=short_error(exc))
         raise SessionBrowserError("session_unavailable") from None
     _summarize(info, messages)
 
     lines, starts = _render(info, messages)
     text = "\n".join(lines) + "\n"
     try:
-        directory = export_directory()
         os.makedirs(directory, mode=0o700, exist_ok=True)
-        if os.name != "nt":
-            os.chmod(directory, 0o700)
-        now = time.time()
+        os.chmod(directory, 0o700)
+        _sweep(directory, now)
         stamp = time.strftime("%Y%m%dT%H%M%S", time.localtime(now))
         fd, path = tempfile.mkstemp(
             prefix=f"session-{info.session_id[:8]}-{stamp}-", suffix=".md", dir=directory
         )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(text)
-        except OSError:
-            os.unlink(path)
-            raise
-        _sweep(directory, now)
-    except (OSError, ValueError):
-        raise SessionBrowserError("session_export_unavailable") from None
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+    except OSError as exc:
+        log_event("session_export", "export_failed", project=project,
+                  session_id=info.session_id, client=info.client, directory=directory,
+                  error_type=type(exc).__name__, errno=getattr(exc, "errno", None),
+                  error_code=("permission_denied" if isinstance(exc, PermissionError)
+                              else "io_error"),
+                  error=short_error(exc))
+        raise
 
     tokens = estimate_tokens(text)
     exceeds = tokens > FULL_READ_TOKEN_THRESHOLD
     chunks = _chunks(messages, starts, len(lines)) if exceeds else []
-    # Match the numbered line ranges exactly, even for very long single lines.
-    boundaries = []
-    if chunks:
-        first_lines = {chunk["first_line"] for chunk in chunks}
-        pos = 0
-        for number, line in enumerate(lines, 1):
-            if number in first_lines:
-                boundaries.append(pos)
-            pos += len(line) + 1
-        boundaries.append(pos)
+    log_event("session_export", "export_completed", project=project,
+              session_id=info.session_id, client=info.client, directory=directory,
+              path=path, bytes=len(text.encode("utf-8")), message_count=len(messages),
+              estimated_tokens=tokens, exceeds_threshold=exceeds,
+              chunks_count=len(chunks),
+              duration_ms=round((time.perf_counter() - started) * 1000, 1))
     return SessionExport(
         session=info,
         path=path,
         estimated_tokens=tokens,
         exceeds_threshold=exceeds,
         chunks=chunks,
-        markdown=text,
-        chunk_ranges=tuple(zip(boundaries, boundaries[1:])),
     )

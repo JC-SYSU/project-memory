@@ -5,7 +5,7 @@ use super::{
 use chrono::{DateTime, Datelike, Local, NaiveDate, NaiveDateTime, TimeZone, Timelike};
 use regex::Regex;
 use serde_json::Value as V;
-use std::{borrow::Cow, collections::HashMap, io::BufRead, sync::LazyLock};
+use std::{borrow::Cow, collections::{HashMap, HashSet}, io::BufRead, sync::LazyLock};
 
 pub(super) fn ws(c: char) -> bool {
     c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
@@ -106,7 +106,14 @@ fn clean(mut s: &str, user: bool) -> Result<Option<String>> {
         "<bash-input>",
     ]
     .iter()
-    .any(|prefix| visible.starts_with(prefix));
+    .any(|prefix| visible.starts_with(prefix))
+        || [
+            "[SESSION SNAPSHOT",
+            "[开头已压缩]",
+            "[CURRENT SESSION SNAPSHOT",
+        ]
+        .iter()
+        .any(|prefix| visible.starts_with(prefix));
     Ok((!visible.is_empty() && !control_only).then(|| text.into_owned()))
 }
 fn blocks<'a>(v: &'a V, kind: &'a str) -> impl Iterator<Item = &'a str> {
@@ -309,6 +316,121 @@ impl Summary {
         (self.title, self.latest, self.count)
     }
 }
+struct Node {
+    parent: Option<String>,
+    logical_parent: Option<String>,
+    order: usize,
+    is_boundary: bool,
+}
+
+// The active conversation branch: start at the latest `last-prompt.leafUuid`
+// and walk `parentUuid` back to the root. A compaction boundary has no
+// parentUuid; its `logicalParentUuid` names the previous leaf. When that link
+// is missing (Claude Code does not always keep the record), bridge to the
+// newest uuid-bearing record before the boundary. A chain that cannot be
+// trusted returns None, and the caller keeps every message.
+fn active_chain_ids(nodes: &HashMap<String, Node>, leaf: &str) -> Option<HashSet<String>> {
+    if !nodes.contains_key(leaf) {
+        return None;
+    }
+    let mut children: HashMap<Option<&str>, Vec<&str>> = HashMap::new();
+    for (uuid, node) in nodes {
+        children.entry(node.parent.as_deref()).or_default().push(uuid.as_str());
+    }
+    // The last-prompt record may precede the turn's final records; take the
+    // last appended descendant of that leaf.
+    let mut best = leaf;
+    let mut stack = vec![leaf];
+    let mut seen: HashSet<&str> = HashSet::from([leaf]);
+    while let Some(current) = stack.pop() {
+        if let Some(kids) = children.get(&Some(current)) {
+            for kid in kids {
+                if !seen.insert(kid) {
+                    continue;
+                }
+                stack.push(kid);
+                let kid_order = nodes.get(*kid).map(|node| node.order).unwrap_or(0);
+                let best_order = nodes.get(best).map(|node| node.order).unwrap_or(0);
+                if kid_order > best_order {
+                    best = kid;
+                }
+            }
+        }
+    }
+    let mut active: HashSet<String> = HashSet::new();
+    let mut current = Some(best.to_string());
+    while let Some(id) = current.take() {
+        if active.contains(&id) {
+            break;
+        }
+        let node = nodes.get(&id)?;
+        active.insert(id.clone());
+        let parent = node.parent.clone().or_else(|| node.logical_parent.clone());
+        match parent {
+            Some(parent) if nodes.contains_key(&parent) => current = Some(parent),
+            Some(_) if node.is_boundary => {
+                let boundary_order = node.order;
+                let target = nodes
+                    .iter()
+                    .filter(|(uuid, node)| node.order < boundary_order && !active.contains(*uuid))
+                    .max_by_key(|(_, node)| node.order)
+                    .map(|(uuid, _)| uuid.clone());
+                match target {
+                    Some(target) => current = Some(target),
+                    None => return None,
+                }
+            }
+            Some(_) => return None,
+            None => break,
+        }
+    }
+    if active.is_empty() {
+        return None;
+    }
+    Some(active)
+}
+
+// Parallel tool calls form sibling branches off the active chain. Keep every
+// record whose nearest human/queued turn is on the active chain, so only
+// abandoned human turns are dropped.
+fn expand_active_by_human_root(
+    nodes: &HashMap<String, Node>,
+    active: &mut HashSet<String>,
+    human_roots: &HashSet<String>,
+) {
+    let mut root_cache: HashMap<String, Option<String>> = HashMap::new();
+    let uuids: Vec<String> = nodes.keys().cloned().collect();
+    for uuid in uuids {
+        if active.contains(&uuid) {
+            continue;
+        }
+        let mut path = Vec::new();
+        let mut current = Some(uuid.clone());
+        let mut root: Option<String> = None;
+        while let Some(id) = current.take() {
+            if let Some(cached) = root_cache.get(&id) {
+                root = cached.clone();
+                break;
+            }
+            let Some(node) = nodes.get(&id) else { break };
+            path.push(id.clone());
+            if human_roots.contains(&id) {
+                root = Some(id);
+                break;
+            }
+            current = node.parent.clone();
+        }
+        for item in path {
+            root_cache.insert(item, root.clone());
+        }
+        if let Some(root_id) = root {
+            if active.contains(&root_id) {
+                active.insert(uuid);
+            }
+        }
+    }
+}
+
 pub(super) fn visit<A: Aggregate>(
     files: Files,
     cancel: &impl Fn() -> bool,
@@ -498,6 +620,11 @@ fn visit_mode<A: Aggregate>(
             let mut f = stream(&path)?;
             let mut buf = Vec::new();
             let mut bad_tail = false;
+            let mut nodes = HashMap::<String, Node>::new();
+            let mut leaf_candidates = Vec::<String>::new();
+            let mut pending = Vec::<(Option<String>, Message)>::new();
+            let mut human_roots = HashSet::<String>::new();
+            let mut order = 0usize;
             loop {
                 if cancel() {
                     return Err(Error::Cancelled);
@@ -513,6 +640,7 @@ fn visit_mode<A: Aggregate>(
                 if trim(&line).is_empty() {
                     continue;
                 }
+                order += 1;
                 if bad_tail {
                     return Err(Error::Detail("malformed_line".into()));
                 }
@@ -528,6 +656,29 @@ fn visit_mode<A: Aggregate>(
                         continue;
                     }
                 };
+                if r["type"] == "last-prompt" {
+                    if let Some(leaf) = r["leafUuid"].as_str() {
+                        leaf_candidates.push(leaf.to_string());
+                    }
+                }
+                if let Some(uuid) = r["uuid"].as_str().filter(|u| !u.is_empty()) {
+                    nodes.insert(
+                        uuid.to_string(),
+                        Node {
+                            parent: r["parentUuid"]
+                                .as_str()
+                                .filter(|p| !p.is_empty())
+                                .map(str::to_string),
+                            logical_parent: r["logicalParentUuid"]
+                                .as_str()
+                                .filter(|p| !p.is_empty())
+                                .map(str::to_string),
+                            order,
+                            is_boundary: r["type"] == "system"
+                                && r["subtype"] == "compact_boundary",
+                        },
+                    );
+                }
                 let Some(ts) = r["timestamp"].as_str().filter(|s| !s.is_empty()) else {
                     continue;
                 };
@@ -537,13 +688,16 @@ fn visit_mode<A: Aggregate>(
                 if r["type"] == "assistant" {
                     for s in blocks(&r["message"]["content"], "text") {
                         if let Some(body) = clean(s, false)? {
-                            emit(Message {
-                                line: 0,
-                                body,
-                                user: false,
-                                time: clock.stamp(ts)?,
-                            stamp: ts.to_owned(),
-                            })?
+                            pending.push((
+                                r["uuid"].as_str().filter(|u| !u.is_empty()).map(str::to_string),
+                                Message {
+                                    line: 0,
+                                    body,
+                                    user: false,
+                                    time: clock.stamp(ts)?,
+                                    stamp: ts.to_owned(),
+                                },
+                            ));
                         }
                     }
                 } else {
@@ -588,6 +742,9 @@ fn visit_mode<A: Aggregate>(
                     {
                         continue;
                     }
+                    if let Some(id) = r["uuid"].as_str().filter(|u| !u.is_empty()) {
+                        human_roots.insert(id.to_string());
+                    }
                     if attachment {
                         *queued.entry(key.into()).or_default() += 1
                     } else if let Some(n) = queued.get_mut(key) {
@@ -598,15 +755,36 @@ fn visit_mode<A: Aggregate>(
                         continue;
                     }
                     if let Some(body) = clean(&body, true)? {
-                        emit(Message {
-                            line: 0,
-                            body,
-                            user: true,
-                            time: clock.stamp(ts)?,
-                            stamp: ts.to_owned(),
-                        })?
+                        pending.push((
+                            r["uuid"].as_str().filter(|u| !u.is_empty()).map(str::to_string),
+                            Message {
+                                line: 0,
+                                body,
+                                user: true,
+                                time: clock.stamp(ts)?,
+                                stamp: ts.to_owned(),
+                            },
+                        ));
                     }
                 }
+            }
+            // Drop messages on abandoned rewind branches when the active chain can be
+            // determined; when it cannot, every message is kept (previous behaviour).
+            let leaf = leaf_candidates
+                .into_iter()
+                .rev()
+                .find(|candidate| nodes.contains_key(candidate));
+            if let Some(leaf) = leaf {
+                if let Some(mut active) = active_chain_ids(&nodes, &leaf) {
+                    expand_active_by_human_root(&nodes, &mut active, &human_roots);
+                    pending.retain(|(uuid, _)| match uuid {
+                        Some(id) => active.contains(id),
+                        None => true,
+                    });
+                }
+            }
+            for (_, message) in pending {
+                emit(message)?;
             }
         }
     }
@@ -615,7 +793,32 @@ fn visit_mode<A: Aggregate>(
 
 #[cfg(test)]
 mod tests {
-    use super::clean;
+    use super::{clean, snapshot, Files};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    fn bodies(lines: &[&str]) -> Vec<String> {
+        let dir = std::env::temp_dir().join(format!(
+            "native-parse-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("session.jsonl");
+        std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+        let mut out = Vec::new();
+        if snapshot(Files::Claude(path.clone()), &|| false, None, |m| {
+            out.push(m.body);
+            Ok(())
+        })
+        .is_err()
+        {
+            panic!("snapshot failed");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    }
 
     #[test]
     fn strips_known_protocol_wrappers_for_both_roles() {
@@ -628,5 +831,64 @@ mod tests {
     fn drops_pure_claude_control_messages_but_keeps_prose() {
         assert_eq!(clean("<command-name>clear</command-name>", false).ok().flatten(), None);
         assert_eq!(clean("The command completed successfully.", false).ok().flatten().as_deref(), Some("The command completed successfully."));
+    }
+
+    #[test]
+    fn drops_compaction_injection_markers_for_both_roles() {
+        for marker in [
+            "[SESSION SNAPSHOT — compaction replacement]\n旧快照",
+            "[开头已压缩]\n快照超过内联预算",
+            "[CURRENT SESSION SNAPSHOT — compaction replacement]\n旧快照",
+        ] {
+            assert_eq!(clean(marker, true).ok().flatten(), None);
+            assert_eq!(clean(marker, false).ok().flatten(), None);
+        }
+        assert_eq!(
+            clean("正文里提到 [开头已压缩] 但不以它开头", true).ok().flatten().as_deref(),
+            Some("正文里提到 [开头已压缩] 但不以它开头")
+        );
+    }
+
+    #[test]
+    fn rewind_branch_messages_are_filtered() {
+        let lines = [
+            r#"{"uuid":"u1","type":"user","origin":{"kind":"human"},"timestamp":"2026-01-01T00:00:01Z","message":{"content":"第一问"}}"#,
+            r#"{"uuid":"a1","parentUuid":"u1","type":"assistant","timestamp":"2026-01-01T00:00:02Z","message":{"content":[{"type":"text","text":"回答A"}]}}"#,
+            r#"{"uuid":"u2","parentUuid":"a1","type":"user","origin":{"kind":"human"},"timestamp":"2026-01-01T00:00:03Z","message":{"content":"分支一问题"}}"#,
+            r#"{"uuid":"a2","parentUuid":"u2","type":"assistant","timestamp":"2026-01-01T00:00:04Z","message":{"content":[{"type":"text","text":"分支一回答 ABANDONED"}]}}"#,
+            r#"{"uuid":"u2b","parentUuid":"a1","type":"user","origin":{"kind":"human"},"timestamp":"2026-01-01T00:00:05Z","message":{"content":"分支二问题"}}"#,
+            r#"{"uuid":"a2b","parentUuid":"u2b","type":"assistant","timestamp":"2026-01-01T00:00:06Z","message":{"content":[{"type":"text","text":"分支二回答"}]}}"#,
+            r#"{"type":"last-prompt","leafUuid":"a2b","lastPrompt":"x"}"#,
+        ];
+        assert_eq!(bodies(&lines), vec!["第一问", "回答A", "分支二问题", "分支二回答"]);
+    }
+
+    #[test]
+    fn missing_logical_parent_bridges_before_boundary() {
+        let lines = [
+            r#"{"uuid":"u1","type":"user","origin":{"kind":"human"},"timestamp":"2026-01-01T00:00:01Z","message":{"content":"段一问题"}}"#,
+            r#"{"uuid":"a1","parentUuid":"u1","type":"assistant","timestamp":"2026-01-01T00:00:02Z","message":{"content":[{"type":"text","text":"段一回答"}]}}"#,
+            r#"{"uuid":"cb1","type":"system","subtype":"compact_boundary","parentUuid":null,"logicalParentUuid":"missing-uuid","timestamp":"2026-01-01T00:00:03Z"}"#,
+            r#"{"uuid":"r1","parentUuid":"cb1","type":"user","timestamp":"2026-01-01T00:00:04Z","message":{"content":"[开头已压缩]\n旧快照"}}"#,
+            r#"{"uuid":"a2","parentUuid":"r1","type":"assistant","timestamp":"2026-01-01T00:00:05Z","message":{"content":[{"type":"text","text":"段二回答"}]}}"#,
+            r#"{"type":"last-prompt","leafUuid":"a2","lastPrompt":"x"}"#,
+        ];
+        assert_eq!(bodies(&lines), vec!["段一问题", "段一回答", "段二回答"]);
+    }
+
+    #[test]
+    fn untrustworthy_chain_keeps_all_messages() {
+        let no_leaf = [
+            r#"{"uuid":"u1","type":"user","origin":{"kind":"human"},"timestamp":"2026-01-01T00:00:01Z","message":{"content":"甲"}}"#,
+            r#"{"uuid":"a1","parentUuid":"u1","type":"assistant","timestamp":"2026-01-01T00:00:02Z","message":{"content":[{"type":"text","text":"乙"}]}}"#,
+        ];
+        assert_eq!(bodies(&no_leaf), vec!["甲", "乙"]);
+        let broken = [
+            r#"{"uuid":"u1","type":"user","origin":{"kind":"human"},"timestamp":"2026-01-01T00:00:01Z","message":{"content":"甲"}}"#,
+            r#"{"uuid":"u2","parentUuid":"ghost","type":"user","origin":{"kind":"human"},"timestamp":"2026-01-01T00:00:02Z","message":{"content":"丙"}}"#,
+            r#"{"uuid":"a2","parentUuid":"u2","type":"assistant","timestamp":"2026-01-01T00:00:03Z","message":{"content":[{"type":"text","text":"丁"}]}}"#,
+            r#"{"type":"last-prompt","leafUuid":"a2","lastPrompt":"x"}"#,
+        ];
+        assert_eq!(bodies(&broken), vec!["甲", "丙", "丁"]);
     }
 }

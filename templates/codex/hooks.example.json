@@ -1,0 +1,29 @@
+{
+  "description": "Project Memory Codex hooks (example; merge into ~/.codex/hooks.json). Placeholders: <PYTHON> = interpreter with the memory-palace package installed; <HOME> = user home directory.",
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<PYTHON> -B -m memory_palace.codex_recall_hook",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "^compact$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "<HOME>/.codex/hooks/bin/codex-session-snapshot-compact-hook",
+            "timeout": 30,
+            "additionalContextLimit": 0
+          }
+        ]
+      }
+    ]
+  }
+}

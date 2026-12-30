@@ -1,16 +1,10 @@
 """Claude Code transcript compiler for the session browser.
 
-Verbatim copy of cc-integration/cc_transcript_compiler.py (the capture hook's
-compiler), kept in the palace package so the MCP server does not import the
-hook directory.  Keep both copies identical below this header.
+Compile one Claude Code session JSONL into visible messages.
 
-Compile one Claude Code session JSONL into the frozen Codex-shaped Capture contract.
-
-逐行函数：每条 CC 源行至多产出一条 Capture 消息行，历史行的行位不变。
-/rewind 或编辑重发产生的废弃分支仍保留原行位，以 ``"active": false``
-标记；normalizer 跳过这些行。活动链由最新 ``last-prompt.leafUuid`` 沿
-``parentUuid`` 回溯确定。输出对 append-only 增长的输入保持行号稳定，
-兼容宫殿 §3.3 游标契约。
+逐条编译：每条 CC 源行至多产出一条可见消息。 /rewind 或编辑重发产生的
+废弃分支仍保留原位，以 ``"active": false`` 标记；活动链由最新
+``last-prompt.leafUuid`` 沿 ``parentUuid`` 回溯确定。
 
 白名单（全部由 2026-09-06 对 ~/.claude/projects 全量真实样本的普查背书）：
 - type=="user"  ∧ origin.kind=="human" ∧ 非 isMeta/isSidechain
@@ -38,8 +32,6 @@ import json
 from os import PathLike
 from typing import Any
 
-SOURCE_SESSION_PREFIX = "claude-code-v1:"
-
 #: 已验证的 CC 命令/输出包装标签：以这些开头的可见用户文本是壳，不是人话。
 #: <command-message> 变体由 2026-09-06 全量侧漏审计实证（6 条技能调用壳）。
 _EXCLUDED_USER_PREFIXES = (
@@ -58,25 +50,6 @@ class CompileError(ValueError):
         self.kind = kind
         self.source_line = source_line
         super().__init__(f"{kind} at source line {source_line}")
-
-
-def dumps(obj: dict[str, Any]) -> str:
-    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
-
-
-def source_session_id_for(cc_session_id: str) -> str:
-    """Namespaced so palace cursors/records never collide with Codex uuids."""
-    return SOURCE_SESSION_PREFIX + cc_session_id
-
-
-def session_meta_line(*, source_session_id: str, cwd: str, timestamp: str) -> str:
-    return dumps(
-        {
-            "timestamp": timestamp,
-            "type": "session_meta",
-            "payload": {"id": source_session_id, "cwd": cwd},
-        }
-    )
 
 
 def _user_payload(record: dict[str, Any]) -> str | None:
@@ -356,49 +329,3 @@ def compile_visible_messages(
         for timestamp, role, text, active in compile_capture_messages(transcript_path)
         if active
     ]
-
-
-def build_capture_lines(
-    messages: list[tuple[str, str, str]] | list[tuple[str, str, str, bool]],
-    *,
-    source_session_id: str,
-    cwd: str,
-    meta_timestamp: str,
-) -> list[str]:
-    """Assemble the full Codex-shaped Capture JSONL body (header first).
-
-    Four-element messages carry an explicit active flag; inactive entries keep
-    their line position and are marked ``"active": false`` so the normalizer
-    can skip them without shifting the cursor's line axis.
-    """
-    capture = [
-        session_meta_line(
-            source_session_id=source_session_id, cwd=cwd, timestamp=meta_timestamp
-        )
-    ]
-    for item in messages:
-        if len(item) == 4:
-            timestamp, role, body, active = item
-        else:
-            timestamp, role, body = item
-            active = True
-        if role == "user":
-            record = {
-                "timestamp": timestamp,
-                "type": "event_msg",
-                "payload": {"type": "user_message", "message": body},
-            }
-        else:
-            record = {
-                "timestamp": timestamp,
-                "type": "response_item",
-                "payload": {
-                    "type": "message",
-                    "role": "assistant",
-                    "content": [{"type": "output_text", "text": body}],
-                },
-            }
-        if not active:
-            record["active"] = False
-        capture.append(dumps(record))
-    return capture

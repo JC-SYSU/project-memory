@@ -24,7 +24,6 @@ __all__ = [
     "ROLLOUT_SUFFIXES",
     "RolloutDecodeError",
     "RolloutDecoderUnavailable",
-    "is_rollout_file_name",
     "open_rollout_binary",
     "open_rollout_text",
 ]
@@ -69,10 +68,6 @@ class _DecodeErrorMapper(io.RawIOBase):
             self._inner.close()
         finally:
             super().close()
-
-
-def is_rollout_file_name(name: str) -> bool:
-    return name.endswith(ROLLOUT_SUFFIXES)
 
 
 def _open_zstd_raw(path: str) -> BinaryIO:

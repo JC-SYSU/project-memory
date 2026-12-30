@@ -45,7 +45,7 @@ actor SessionSearch {
     private struct Document {let revision:Int64, lines:[Line]}
     private var documents:[TitleKey:Document]=[:]
     private let file:String
-    init(file:String = (ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory())+"/.memory-palace-runtime/data/reader/snapshot-v1.sqlite"){
+    init(file:String = (ProcessInfo.processInfo.environment["HOME"] ?? NSHomeDirectory())+"/Library/Caches/local.memorypalace.reader/snapshot-v1.sqlite"){
         self.file=file
     }
     fileprivate static func normalized(_ s:String)->String {
