@@ -73,6 +73,10 @@ def main() -> int:
         exports = temp / "exports"
         tmpdir.mkdir()
         env = os.environ.copy()
+        # The temporary HOME hides the rustup toolchain; keep the real toolchain homes.
+        for name, default in (("RUSTUP_HOME", Path.home() / ".rustup"), ("CARGO_HOME", Path.home() / ".cargo")):
+            if name not in env and default.is_dir():
+                env[name] = str(default)
         env.update({
             "HOME": home,
             "TMPDIR": str(tmpdir),
